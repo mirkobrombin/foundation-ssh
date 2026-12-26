@@ -1,0 +1,315 @@
+package ssh
+
+import crypto
+import kdf
+import octets
+import pubkey
+import sshkey
+import std.text
+import vec
+
+// The methods that this side knows, the best ones first.
+fn exchanges() [5]String {
+    [
+        "curve25519-sha256",
+        "curve25519-sha256@libssh.org",
+        "ecdh-sha2-nistp256",
+        "ecdh-sha2-nistp384",
+        "ecdh-sha2-nistp521"
+    ]
+}
+
+fn hostKinds() [6]String {
+    [
+        "ssh-ed25519",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "rsa-sha2-512",
+        "rsa-sha2-256"
+    ]
+}
+
+fn ciphers() [4]String {
+    [
+        "aes128-gcm@openssh.com",
+        "aes256-gcm@openssh.com",
+        "aes256-ctr",
+        "aes128-ctr"
+    ]
+}
+
+fn codes() [4]String {
+    [
+        "hmac-sha2-256-etm@openssh.com",
+        "hmac-sha2-512-etm@openssh.com",
+        "hmac-sha2-256",
+        "hmac-sha2-512"
+    ]
+}
+
+fn listed(names [String]) String {
+    var out = ""
+    for name in names {
+        if out != "" {
+            out += ","
+        }
+        out += name
+    }
+    out
+}
+
+// Lists the kinds of host keys, with those first that are known for a server.
+fn preferred(known vec.Vec<String>) String {
+    var first = ""
+    var last = ""
+    const kinds = hostKinds()
+    for kind in kinds {
+        var isKnown = false
+        known.Each(fn(at usize, one String) void capture(kind, &isKnown) {
+            const isRSA = one == "ssh-rsa" && text.StartsWith(kind, "rsa-")
+            isKnown = isKnown || text.Equal(one, kind) || isRSA
+        })
+        if isKnown {
+            first += "," + kind
+        } else {
+            last += "," + kind
+        }
+    }
+    const all = first + last
+    const out = text.Slice(all, 1, text.ByteLen(all)) else {
+        return ""
+    }
+    out
+}
+
+// Finds the first name of one list that is in the other list too.
+fn common(mine String, theirs String) Option<String> {
+    var rest = octets.FromText(mine)
+    while !rest.IsEmpty() {
+        var end = rest.Len()
+        match rest.Find(44, 0) {
+            Some(place): {
+                end = place
+            }
+            None: {}
+        }
+        const name = rest.Part(0, end).Text() else {
+            return .None
+        }
+        if isListed(theirs, name) return .Some(name)
+        if end == rest.Len() return .None
+        rest = rest.Part(end + 1, rest.Len())
+    }
+    .None
+}
+
+fn isListed(names String, name String) bool {
+    text.Contains("," + names + ",", "," + name + ",")
+}
+
+// Writes what this side can do.
+fn offer(kinds String) octets.Octets {
+    var out = sshkey.NewWriter()
+    out.Byte(20)
+    out.Data.Add(random(16))
+    // The last two do not name methods. They say that this side counts its
+    // packets anew after each exchange, and that it hears of extensions.
+    const marks = ",ext-info-c,kex-strict-c-v00@openssh.com"
+    out.Text(listed(exchanges()) + marks)
+    out.Text(kinds)
+    out.Text(listed(ciphers()))
+    out.Text(listed(ciphers()))
+    out.Text(listed(codes()))
+    out.Text(listed(codes()))
+    out.Text("none")
+    out.Text("none")
+    out.Text("")
+    out.Text("")
+    out.Bool(false)
+    out.Number(0)
+    out.Data.Copy()
+}
+
+// What both sides agreed on.
+struct terms {
+    exchange String
+    hostKind String
+    sending armour
+    receiving armour
+    isStrict bool
+    // Tells that the other side has sent a packet that nobody wants, as it
+    // took other methods for granted.
+    hasStray bool
+}
+
+// Compares what the other side can do with what this side can.
+fn agree(theirs octets.Octets, kinds String) Result<terms, Error> {
+    var from = sshkey.NewReader(theirs.Part(17, theirs.Len()))
+    var lists = vec.New<String>()
+    while lists.Len() < 10 {
+        const list = from.Text() else {
+            return .Err(damaged("its list of methods is cut short"))
+        }
+        lists.Push($list)
+    }
+    const isEager = from.Bool() else {
+        return .Err(damaged("its list of methods is cut short"))
+    }
+    const exchange = common(listed(exchanges()), at(lists, 0)) else {
+        return .Err(.Mismatch(purpose = "key exchange"))
+    }
+    const hostKind = common(kinds, at(lists, 1)) else {
+        return .Err(.Mismatch(purpose = "kind of host key"))
+    }
+    const sending = armourFor(at(lists, 2), at(lists, 4)) else reason {
+        return .Err(reason)
+    }
+    const receiving = armourFor(at(lists, 3), at(lists, 5)) else reason {
+        return .Err(reason)
+    }
+    const isGuessed = text.StartsWith(at(lists, 0) + ",", exchange + ",") &&
+        text.StartsWith(at(lists, 1) + ",", hostKind + ",")
+    .Ok(terms {
+        isStrict = isListed(at(lists, 0), "kex-strict-s-v00@openssh.com")
+        hasStray = isEager && !isGuessed
+        exchange = exchange
+        hostKind = hostKind
+        sending = sending
+        receiving = receiving
+    })
+}
+
+fn at(lists vec.Vec<String>, index usize) String {
+    var out = ""
+    discard lists.Visit(index, fn(one String) void capture(&out) {
+        out = text.Copy(one)
+    })
+    out
+}
+
+fn armourFor(ciphersThere String, codesThere String) Result<armour, Error> {
+    const cipher = common(listed(ciphers()), ciphersThere) else {
+        return .Err(.Mismatch(purpose = "cipher"))
+    }
+    if text.Contains(cipher, "gcm") return .Ok(armourOf(cipher, ""))
+    const code = common(listed(codes()), codesThere) else {
+        return .Err(.Mismatch(purpose = "code against changes"))
+    }
+    .Ok(armourOf(cipher, code))
+}
+
+// The half of a secret that only this side knows.
+enum half {
+    modern(key own crypto.X25519Key)
+    curve(key pubkey.PrivateKey)
+}
+
+fn newHalf(exchange String) Option<half> {
+    if text.StartsWith(exchange, "curve25519") {
+        const key = crypto.NewX25519Key() else {
+            return .None
+        }
+        return .Some(.modern(key = key))
+    }
+    var kind = pubkey.Kind.P256
+    if text.EndsWith(exchange, "384") {
+        kind = .P384
+    }
+    if text.EndsWith(exchange, "521") {
+        kind = .P521
+    }
+    const key = pubkey.NewKey(kind) else {
+        return .None
+    }
+    .Some(.curve(key = key))
+}
+
+fn digestFor(exchange String) kdf.Digest {
+    if text.EndsWith(exchange, "384") return .SHA384
+    if text.EndsWith(exchange, "521") return .SHA512
+    .SHA256
+}
+
+// Returns the half that the other side may know.
+fn shown(half half) octets.Octets {
+    match half {
+        modern(key): {
+            const public = key.Public.Copy() else {
+                return octets.New()
+            }
+            return octets.FromBytes(public)
+        }
+        curve(key): {
+            const point = key.Public().Point() else {
+                return octets.New()
+            }
+            var out = octets.New()
+            out.Push(4)
+            out.Add(point.X)
+            out.Add(point.Y)
+            return out
+        }
+    }
+}
+
+// Agrees on the secret with the half of the other side.
+fn secretWith(half half, theirs octets.Octets) Option<octets.Octets> {
+    match half {
+        modern(key): {
+            const made = key.Agree(theirs.Bytes()) else {
+                return .None
+            }
+            return .Some(octets.FromBytes(made))
+        }
+        curve(key): {
+            const size = theirs.Len() / 2
+            if theirs.Len() < 3 || theirs.At(0) != 4 return .None
+            const point = pubkey.Point {
+                X = theirs.Part(1, size + 1)
+                Y = theirs.Part(size + 1, theirs.Len())
+            }
+            const other = pubkey.FromPoint(key.Kind(), point) else {
+                return .None
+            }
+            const made = key.Agree(other) else {
+                return .None
+            }
+            return .Some(made)
+        }
+    }
+}
+
+// Makes the guard of one direction. The letters tell what a key is for.
+struct roots {
+    digest kdf.Digest
+    // Holds the secret and what was said, which all keys start with.
+    front octets.Octets
+    session octets.Octets
+}
+
+methods roots {
+    fn key(self, letter u64, size usize) octets.Octets {
+        var first = self.front.Copy()
+        first.Push(letter)
+        first.Add(self.session)
+        var out = kdf.Sum(self.digest, first)
+        while out.Len() < size {
+            var next = self.front.Copy()
+            next.Add(out)
+            out.Add(kdf.Sum(self.digest, next))
+        }
+        out.Part(0, size)
+    }
+
+    fn guard(self, armour armour, letter u64) guard {
+        guard {
+            armour = armour
+            key = self.key(letter + 2, armour.keySize)
+            start = self.key(letter, armour.startSize)
+            codeKey = self.key(letter + 4, armour.codeSize)
+            count = 0
+            first = octets.New()
+        }
+    }
+}

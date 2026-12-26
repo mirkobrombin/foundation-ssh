@@ -1,0 +1,445 @@
+package ssh
+
+import kdf
+import octets
+import pubkey
+import sshkey
+import std.collections
+import std.text
+import stream
+
+// The packets of one connection, below everything else. It never waits and
+// never touches the network: `next` takes what has come, and `out` holds what
+// is to be sent.
+struct wire {
+    // Lists the kinds of host keys, the best first.
+    kinds String
+    // Holds the first line of each side.
+    mine String
+    theirs String
+    out octets.Octets
+    // Holds what has to wait until both sides have new keys.
+    held own collections.Queue<octets.Octets>
+    sealer guard
+    opener guard
+    later Option<guard>
+    // Tells that this side has offered its methods and not yet sent that the
+    // new keys are in use.
+    isChanging bool
+    offered octets.Octets
+    terms Option<terms>
+    half Option<half>
+    hasStray bool
+    isStrict bool
+    // Names the connection. It is the first digest of all.
+    session octets.Octets
+    hostKey Option<pubkey.PublicKey>
+    // Lists the signatures that the server takes, when it says so.
+    signatures String
+    // Counts the bytes since the last exchange.
+    volume u64
+}
+
+fn newWire($kinds String) own wire {
+    var out = own wire {
+        kinds = kinds
+        mine = "SSH-2.0-Foundation"
+        theirs = ""
+        out = octets.New()
+        held = collections.NewQueue<octets.Octets>()
+        sealer = bareGuard()
+        opener = bareGuard()
+        later = .None
+        isChanging = false
+        offered = octets.New()
+        terms = .None
+        half = .None
+        hasStray = false
+        isStrict = false
+        session = octets.New()
+        hostKey = .None
+        signatures = ""
+        volume = 0
+    }
+    out.out.AddText(out.mine + "\r\n")
+    out.change()
+    out
+}
+
+methods wire {
+    // Tells whether the keys of both directions are in use.
+    fn isReady(self) bool {
+        !self.session.IsEmpty() && !self.isChanging && self.later.IsNone()
+    }
+
+    fn takeOut(&self) octets.Octets {
+        replace self.out with octets.New()
+    }
+
+    // Sends a message, or keeps it until there are new keys.
+    fn put(&self, payload octets.Octets) void {
+        if self.isChanging && payload.At(0) >= 5 && !isExchange(payload) {
+            self.held.Enqueue(payload.Copy())
+            return
+        }
+        const packet = self.sealer.seal(payload) else {
+            panic("a packet cannot be encrypted")
+        }
+        self.volume += u64.From(packet.Len())
+        self.out.Add(packet)
+    }
+
+    // Starts an exchange of new keys.
+    fn change(&self) void {
+        const offer = offer(self.kinds)
+        self.put(offer)
+        self.offered = offer
+        self.isChanging = true
+        self.volume = 0
+    }
+
+    // Starts one when the keys were in use for long enough.
+    fn refresh(&self) void {
+        if self.volume >= 1073741824 && self.isReady() {
+            self.change()
+        }
+    }
+
+    // Ends the connection with a word to the server.
+    fn leave(&self, code u64, words String) void {
+        var out = sshkey.NewWriter()
+        out.Byte(1)
+        out.Number(code)
+        out.Text(words)
+        out.Text("")
+        self.put(out.Data)
+    }
+
+    // Returns the next message that is not about the connection itself, or
+    // nothing when more has to come first.
+    fn next(&self, &line stream.Stream) Result<Option<octets.Octets>, Error> {
+        if self.theirs == "" {
+            const isThere = self.greet(&line) else reason {
+                return .Err(reason)
+            }
+            if !isThere return .Ok(.None)
+        }
+        while true {
+            const opened = self.opener.open(&line) else reason {
+                return .Err(reason)
+            }
+            const payload = opened else {
+                break
+            }
+            self.volume += u64.From(payload.Len())
+            const isOurs = self.absorb(payload) else reason {
+                return .Err(reason)
+            }
+            if !isOurs return .Ok(.Some(payload))
+        }
+        .Ok(.None)
+    }
+
+    // Reads the first line of the server. Others may stand before it.
+    fn greet(&self, &line stream.Stream) Result<bool, Error> {
+        while true {
+            var at usize = 0
+            while at < line.Len() && line.At(at) != 10 {
+                at += 1
+            }
+            if at > 8192 return .Err(damaged("this is no SSH"))
+            if at == line.Len() return .Ok(false)
+            const all = line.Take(at + 1)
+            var end = at
+            if end > 0 && all.At(end - 1) == 13 {
+                end -= 1
+            }
+            const words = all.Part(0, end).Text() else {
+                return .Err(damaged("this is no SSH"))
+            }
+            if !text.StartsWith(words, "SSH-") {
+                continue
+            }
+            const isNew = text.StartsWith(words, "SSH-2.0-")
+            if !isNew && !text.StartsWith(words, "SSH-1.99-") {
+                return .Err(.Mismatch(purpose = "version of SSH"))
+            }
+            self.theirs = words
+            return .Ok(true)
+        }
+        .Ok(false)
+    }
+
+    // Does what a message about the connection asks for. Gives false when it
+    // is about something else.
+    fn absorb(&self, payload octets.Octets) Result<bool, Error> {
+        const kind = payload.At(0)
+        // Before the first keys nobody but the server itself has checked what
+        // comes, so nothing else may come in between.
+        const isEarly = self.session.IsEmpty() && !self.offered.IsEmpty()
+        if kind >= 20 && kind <= 49 {
+            const done = self.exchange(kind, payload)
+            done else reason {
+                return .Err(reason)
+            }
+            return .Ok(true)
+        }
+        if kind == 1 return .Err(farewell(payload))
+        if isEarly && (self.isStrict || kind > 4) {
+            return .Err(damaged("something came before the keys"))
+        }
+        if kind == 7 {
+            self.hear(payload)
+            return .Ok(true)
+        }
+        // These are remarks, and answers to what it did not understand.
+        .Ok(kind >= 2 && kind <= 4)
+    }
+
+    // Reads which extensions the server has.
+    fn hear(&self, payload octets.Octets) void {
+        var from = sshkey.NewReader(payload.Part(1, payload.Len()))
+        const count = from.Number() else {
+            return
+        }
+        var left = count
+        while left > 0 {
+            const name = from.Text() else {
+                return
+            }
+            const value = from.Bytes() else {
+                return
+            }
+            if name == "server-sig-algs" {
+                self.signatures = textOf(value)
+            }
+            left -= 1
+        }
+    }
+
+    // Tells the server that a message made no sense here.
+    fn wonder(&self) void {
+        var out = sshkey.NewWriter()
+        out.Byte(3)
+        // The last packet was counted already.
+        out.Number((self.opener.count + 4294967295) % 4294967296)
+        self.put(out.Data)
+    }
+
+    // Goes one step on in an exchange of keys.
+    fn exchange(
+        &self,
+        kind u64,
+        payload octets.Octets
+    ) Result<void, Error> {
+        if kind == 20 return self.compare(payload)
+        if kind == 21 {
+            const later = replace self.later with .None
+            const guard = later else {
+                return .Err(damaged("there are no new keys"))
+            }
+            const seen = self.opener.count
+            self.opener = guard
+            if !self.isStrict {
+                self.opener.count = seen
+            }
+            return .Ok
+        }
+        if self.hasStray {
+            self.hasStray = false
+            return .Ok
+        }
+        if kind == 31 return self.conclude(payload)
+        .Err(damaged("a message about keys makes no sense"))
+    }
+
+    // Agrees on the methods and sends this half of the secret.
+    fn compare(&self, payload octets.Octets) Result<void, Error> {
+        if self.later.IsSome() || self.terms.IsSome() {
+            return .Err(damaged("it changes the keys twice at once"))
+        }
+        if payload.Len() < 17 return .Err(damaged("its methods are missing"))
+        const isFirst = self.session.IsEmpty()
+        if !self.isChanging {
+            self.change()
+        }
+        const terms = agree(payload, self.kinds) else reason {
+            return .Err(reason)
+        }
+        if isFirst {
+            self.isStrict = terms.isStrict
+            // Something may have come before, which is not allowed.
+            if self.isStrict && self.opener.count != 1 {
+                return .Err(damaged("something came before the keys"))
+            }
+        }
+        self.hasStray = terms.hasStray
+        const half = newHalf(terms.exchange) else {
+            return .Err(.Mismatch(purpose = "key exchange"))
+        }
+        var out = sshkey.NewWriter()
+        out.Byte(30)
+        out.Bytes(shown(half))
+        self.put(out.Data)
+        self.half = .Some(half)
+        self.terms = .Some(terms)
+        // What was said is part of the digest.
+        self.offered = said(self.offered, payload)
+        .Ok
+    }
+
+    // Checks who the server is, and takes the new keys.
+    fn conclude(&self, payload octets.Octets) Result<void, Error> {
+        const heldTerms = replace self.terms with .None
+        const heldHalf = replace self.half with .None
+        const wrong = "its answer about keys is damaged"
+        const terms = heldTerms else {
+            return .Err(damaged(wrong))
+        }
+        const half = heldHalf else {
+            return .Err(damaged(wrong))
+        }
+        const answer = answerIn(payload) else {
+            return .Err(damaged(wrong))
+        }
+        const secret = secretWith(half, answer.half) else {
+            return .Err(damaged("its half of the secret is wrong"))
+        }
+        const digest = digestFor(terms.exchange)
+        var all = sshkey.NewWriter()
+        all.Text(self.mine)
+        all.Text(self.theirs)
+        all.Data.Add(self.offered)
+        all.Bytes(answer.key)
+        all.Bytes(shown(half))
+        all.Bytes(answer.half)
+        all.Integer(secret)
+        const mark = kdf.Sum(digest, all.Data)
+        const known = self.recognize(answer, mark, terms.hostKind)
+        known else reason {
+            return .Err(reason)
+        }
+        if self.session.IsEmpty() {
+            self.session = mark.Copy()
+        }
+        var front = sshkey.NewWriter()
+        front.Integer(secret)
+        front.Data.Add(mark)
+        const roots = roots {
+            digest = digest
+            front = front.Data.Copy()
+            session = self.session.Copy()
+        }
+        self.adopt(roots, terms)
+        .Ok
+    }
+
+    // Checks that the server holds the key that it shows.
+    fn recognize(
+        &self,
+        answer answer,
+        mark octets.Octets,
+        hostKind String
+    ) Result<void, Error> {
+        const key = sshkey.FromBlob(answer.key) else reason {
+            return .Err(damaged(sshkey.Reason(reason)))
+        }
+        const isKind = isMadeWith(answer.signature, hostKind)
+        if !isKind || !sshkey.Verify(key, mark, answer.signature) {
+            return .Err(damaged("it does not hold the key that it shows"))
+        }
+        const before = replace self.hostKey with .None
+        match before {
+            Some(old): {
+                if !old.Equal(key) return .Err(.Changed(key = key))
+            }
+            None: {}
+        }
+        self.hostKey = .Some(key)
+        .Ok
+    }
+
+    fn adopt(&self, roots roots, terms terms) void {
+        const used = octets.FromHex("15") else {
+            return
+        }
+        self.put(used)
+        const sent = self.sealer.count
+        self.sealer = roots.guard(terms.sending, 65)
+        if !self.isStrict {
+            self.sealer.count = sent
+        }
+        self.later = .Some(roots.guard(terms.receiving, 66))
+        self.isChanging = false
+        self.offered = octets.New()
+        while !self.held.IsEmpty() {
+            const next = self.held.Dequeue() else {
+                break
+            }
+            self.put(next)
+        }
+    }
+}
+
+// Tells whether a message belongs to the exchange of keys.
+fn isExchange(payload octets.Octets) bool {
+    const kind = payload.At(0)
+    kind >= 20 && kind <= 49
+}
+
+// Puts what both sides offered together, as the digest wants it.
+fn said(mine octets.Octets, theirs octets.Octets) octets.Octets {
+    var out = sshkey.NewWriter()
+    out.Bytes(mine)
+    out.Bytes(theirs)
+    out.Data.Copy()
+}
+
+struct answer {
+    key octets.Octets
+    half octets.Octets
+    signature octets.Octets
+}
+
+fn answerIn(payload octets.Octets) Option<answer> {
+    var from = sshkey.NewReader(payload.Part(1, payload.Len()))
+    const key = from.Bytes() else {
+        return .None
+    }
+    const half = from.Bytes() else {
+        return .None
+    }
+    const signature = from.Bytes() else {
+        return .None
+    }
+    .Some(answer { key = key half = half signature = signature })
+}
+
+// Tells whether a signature was made with the method that was agreed on.
+fn isMadeWith(signature octets.Octets, name String) bool {
+    var from = sshkey.NewReader(signature.Copy())
+    const found = from.Text() else {
+        return false
+    }
+    found == name
+}
+
+// Returns why the server has ended the connection.
+fn farewell(payload octets.Octets) Error {
+    var from = sshkey.NewReader(payload.Part(1, payload.Len()))
+    const code = from.Number() else {
+        return .Gone
+    }
+    const words = from.Bytes() else {
+        return .Gone
+    }
+    if code == 11 return .Gone
+    .Ended(reason = textOf(words))
+}
+
+fn textOf(data octets.Octets) String {
+    const found = data.Text() else {
+        return "?"
+    }
+    found
+}

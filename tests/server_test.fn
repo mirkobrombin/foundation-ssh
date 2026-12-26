@@ -1,0 +1,546 @@
+package ssh
+
+import kdf
+import octets
+import pubkey
+import sshkey
+import std.net
+import std.time
+import stream
+import vec
+
+// A server that knows just enough to try the client.
+struct peer {
+    line own stream.Stream
+    sealer guard
+    opener guard
+    key pubkey.PrivateKey
+    session octets.Octets
+    there u64
+    // Tells that nothing more may be sent on the channel.
+    isClosed bool
+}
+
+struct said {
+    peer own peer
+    payload octets.Octets
+}
+
+fn serverOffer() octets.Octets {
+    var out = sshkey.NewWriter()
+    out.Byte(20)
+    out.Data.Add(random(16))
+    out.Text("curve25519-sha256,kex-strict-s-v00@openssh.com")
+    out.Text("ssh-ed25519")
+    out.Text("aes256-ctr,aes128-gcm@openssh.com")
+    out.Text("aes256-ctr")
+    out.Text("hmac-sha2-256")
+    out.Text("hmac-sha2-256")
+    out.Text("none")
+    out.Text("none")
+    out.Text("")
+    out.Text("")
+    out.Bool(false)
+    out.Number(0)
+    out.Data.Copy()
+}
+
+task say($from own peer, $payload octets.Octets) Option<own peer> {
+    var peer = from
+    const packet = peer.sealer.seal(payload) else {
+        return .None
+    }
+    const moving = spawn write($peer, $packet)
+    const moved = $moving.wait()
+    moved
+}
+
+task write($from own peer, $data octets.Octets) Option<own peer> {
+    const peer { line sealer opener key session there isClosed } = from
+    const writing = line.Write($data)
+    const written = $writing.wait()
+    const next = written else {
+        return .None
+    }
+    .Some(own peer {
+        line = next
+        sealer = sealer
+        opener = opener
+        key = key
+        session = session
+        there = there
+        isClosed = isClosed
+    })
+}
+
+task more($from own peer) Option<own peer> {
+    const peer { line sealer opener key session there isClosed } = from
+    const reading = line.More()
+    const read = $reading.wait()
+    const next = read else {
+        return .None
+    }
+    .Some(own peer {
+        line = next
+        sealer = sealer
+        opener = opener
+        key = key
+        session = session
+        there = there
+        isClosed = isClosed
+    })
+}
+
+task listen($from own peer) Option<said> {
+    var peer = from
+    while true {
+        const opened = peer.opener.open(&peer.line) else {
+            return .None
+        }
+        match opened {
+            Some(payload): {
+                return .Some(said { peer = peer payload = payload })
+            }
+            None: {}
+        }
+        const moving = spawn more($peer)
+        const moved = $moving.wait()
+        const next = moved else {
+            return .None
+        }
+        peer = next
+    }
+    .None
+}
+
+// Exchanges keys, once the methods of both sides are known.
+task trade(
+    $from own peer,
+    $mine octets.Octets,
+    $theirs octets.Octets
+) Option<own peer> {
+    const hearing = spawn listen($from)
+    const heard = $hearing.wait()
+    const both = heard else {
+        return .None
+    }
+    const said { peer payload } = both
+    var reader = sshkey.NewReader(payload.Part(1, payload.Len()))
+    const other = reader.Bytes() else {
+        return .None
+    }
+    const half = newHalf("curve25519-sha256") else {
+        return .None
+    }
+    const secret = secretWith(half, other) else {
+        return .None
+    }
+    const blob = sshkey.Blob(peer.key.Public()) else {
+        return .None
+    }
+    var all = sshkey.NewWriter()
+    all.Text("SSH-2.0-Foundation")
+    all.Text("SSH-2.0-Test")
+    all.Bytes(theirs)
+    all.Bytes(mine)
+    all.Bytes(blob)
+    all.Bytes(other)
+    all.Bytes(shown(half))
+    all.Integer(secret)
+    const mark = kdf.Sum(.SHA256, all.Data)
+    const signature = sshkey.Sign(peer.key, "ssh-ed25519", mark) else {
+        return .None
+    }
+    var answer = sshkey.NewWriter()
+    answer.Byte(31)
+    answer.Bytes(blob)
+    answer.Bytes(shown(half))
+    answer.Bytes(signature)
+    const answering = spawn say($peer, answer.Data.Copy())
+    const answered = $answering.wait()
+    const next = answered else {
+        return .None
+    }
+    const using = spawn say($next, one(21))
+    const used = $using.wait()
+    const ready = used else {
+        return .None
+    }
+    var current = ready
+    if current.session.IsEmpty() {
+        current.session = mark.Copy()
+    }
+    var front = sshkey.NewWriter()
+    front.Integer(secret)
+    front.Data.Add(mark)
+    const roots = roots {
+        digest = .SHA256
+        front = front.Data.Copy()
+        session = current.session.Copy()
+    }
+    current.sealer = roots.guard(armourOf("aes256-ctr", "hmac-sha2-256"), 66)
+    const waiting = spawn listen($current)
+    const waited = $waiting.wait()
+    const last = waited else {
+        return .None
+    }
+    const said { peer as done payload as word } = last
+    if word.At(0) != 21 return .None
+    var after = done
+    after.opener = roots.guard(armourOf("aes128-gcm@openssh.com", ""), 65)
+    .Some(after)
+}
+
+fn one(kind u64) octets.Octets {
+    var out = octets.New()
+    out.Push(kind)
+    out
+}
+
+// Serves one client, and returns what it has seen.
+task serve(
+    $listener own net.TcpListener,
+    $key pubkey.PrivateKey
+) String {
+    const accepting = spawn net.Accept($listener)
+    const outcome = $accepting.wait()
+    const net.AcceptOutcome { Listener Value } = outcome
+    const connection = Value else {
+        return "no client"
+    }
+    const over = stream.Over($connection, time.Seconds(5)) else {
+        return "no stream"
+    }
+    var peer = own peer {
+        line = over
+        sealer = bareGuard()
+        opener = bareGuard()
+        key = key
+        session = octets.New()
+        there = 0
+        isClosed = false
+    }
+    const mine = serverOffer()
+    var first = octets.FromText("a line before\r\nSSH-2.0-Test\r\n")
+    const packet = peer.sealer.seal(mine) else {
+        return "no packet"
+    }
+    first.Add(packet)
+    const writing = spawn write($peer, $first)
+    const written = $writing.wait()
+    const greeted = written else {
+        return "gone"
+    }
+    var current = greeted
+    // The first line of the client has 20 bytes.
+    while current.line.Len() < 20 {
+        const moving = spawn more($current)
+        const moved = $moving.wait()
+        const next = moved else {
+            return "gone"
+        }
+        current = next
+    }
+    current.line.Skip(20)
+    const hearing = spawn listen($current)
+    const heard = $hearing.wait()
+    const both = heard else {
+        return "gone"
+    }
+    const said { peer as offered payload } = both
+    const trading = spawn trade($offered, $mine, $payload)
+    const traded = $trading.wait()
+    const ready = traded else {
+        return "no keys"
+    }
+    const answering = spawn answerAll($ready)
+    const seen = $answering.wait()
+    seen
+}
+
+// Answers messages until the client goes.
+task answerAll($from own peer) String {
+    var peer = from
+    var seen = ""
+    while true {
+        const hearing = spawn listen($peer)
+        const heard = $hearing.wait()
+        const both = heard else {
+            return seen + "gone"
+        }
+        const said { peer as current payload } = both
+        const kind = payload.At(0)
+        seen += word(kind, payload)
+        if kind == 1 return seen
+        const doing = spawn react($current, $payload)
+        const done = $doing.wait()
+        const next = done else {
+            return seen + "lost"
+        }
+        peer = next
+    }
+    seen
+}
+
+// Notes what has come, without what may come more or less often.
+fn word(kind u64, payload octets.Octets) String {
+    if kind == 1 return "bye"
+    if kind == 50 return "login "
+    if kind == 90 return "open "
+    if kind == 97 return "close "
+    ""
+}
+
+task sayAll(
+    $from own peer,
+    $payloads vec.Vec<octets.Octets>
+) Option<own peer> {
+    var peer = from
+    var left = payloads
+    while !left.IsEmpty() {
+        const next = left.Remove(0) else {
+            break
+        }
+        const saying = spawn say($peer, $next)
+        const told = $saying.wait()
+        const after = told else {
+            return .None
+        }
+        peer = after
+    }
+    .Some(peer)
+}
+
+// Does what one message asks for.
+task react($from own peer, $payload octets.Octets) Option<own peer> {
+    var peer = from
+    var reader = sshkey.NewReader(payload.Part(1, payload.Len()))
+    const kind = payload.At(0)
+    var out = vec.New<octets.Octets>()
+    if kind == 5 {
+        out.Push(withText(6, "ssh-userauth"))
+    }
+    if kind == 50 {
+        out.Push(withText(53, "be kind"))
+        out.Push(verdictOn(&reader))
+    }
+    if kind == 90 {
+        const name = textIn(&reader)
+        const there = reader.Number() else {
+            return .None
+        }
+        peer.there = there
+        out.Push(channelFor(name, there))
+    }
+    if kind == 98 {
+        const starting = spawn launchThere($peer, $payload)
+        const started = $starting.wait()
+        return started
+    }
+    if kind == 94 {
+        const id = reader.Number() else {
+            return .None
+        }
+        discard id
+        const data = reader.Bytes() else {
+            return .None
+        }
+        var back = about(94, peer.there)
+        back.Bytes(data)
+        out.Push(back.Data.Copy())
+        var wider = about(93, peer.there)
+        wider.Number(u64.From(data.Len()))
+        out.Push(wider.Data.Copy())
+    }
+    if kind == 96 && !peer.isClosed {
+        var status = about(98, peer.there)
+        status.Text("exit-status")
+        status.Bool(false)
+        status.Number(7)
+        out.Push(status.Data.Copy())
+        out.Push(about(97, peer.there).Data.Copy())
+    }
+    const saying = spawn sayAll($peer, $out)
+    const told = $saying.wait()
+    told
+}
+
+fn textIn(&from sshkey.Reader) String {
+    const found = from.Text() else {
+        return "?"
+    }
+    found
+}
+
+fn withText(kind u64, words String) octets.Octets {
+    var out = sshkey.NewWriter()
+    out.Byte(kind)
+    out.Text(words)
+    out.Text("")
+    out.Data.Copy()
+}
+
+fn verdictOn(&from sshkey.Reader) octets.Octets {
+    const user = textIn(&from)
+    const wanted = textIn(&from)
+    const method = textIn(&from)
+    const isChange = from.Bool() else {
+        return failure()
+    }
+    const words = textIn(&from)
+    const isFine = user == "ada" && words == "secret" && !isChange
+    if method == "password" && isFine && wanted == "ssh-connection" {
+        return one(52)
+    }
+    failure()
+}
+
+fn failure() octets.Octets {
+    var out = sshkey.NewWriter()
+    out.Byte(51)
+    out.Text("password")
+    out.Bool(false)
+    out.Data.Copy()
+}
+
+// Opens a channel with a window so small that data has to go in pieces.
+fn channelFor(name String, there u64) octets.Octets {
+    if name != "session" {
+        var out = about(92, there)
+        out.Number(2)
+        out.Text("no way")
+        out.Text("")
+        return out.Data.Copy()
+    }
+    var out = about(91, there)
+    out.Number(7)
+    out.Number(1000)
+    out.Number(300)
+    out.Data.Copy()
+}
+
+task launchThere($from own peer, $payload octets.Octets) Option<own peer> {
+    var reader = sshkey.NewReader(payload.Part(5, payload.Len()))
+    const request = textIn(&reader)
+    const isAsking = reader.Bool() else {
+        return .None
+    }
+    if request != "exec" || !isAsking return .Some(from)
+    const line = textIn(&reader)
+    const there = from.there
+    var out = vec.New<octets.Octets>()
+    if line == "refuse" {
+        out.Push(about(100, there).Data.Copy())
+        const refusing = spawn sayAll($from, $out)
+        const refused = $refusing.wait()
+        return refused
+    }
+    out.Push(about(99, there).Data.Copy())
+    var before = from
+    if line == "signal" {
+        before.isClosed = true
+        var status = about(98, there)
+        status.Text("exit-signal")
+        status.Bool(false)
+        status.Text("KILL")
+        status.Bool(false)
+        status.Text("")
+        status.Text("")
+        out.Push(status.Data.Copy())
+        out.Push(about(97, there).Data.Copy())
+    }
+    if line == "errors" {
+        var words = about(95, there)
+        words.Number(1)
+        words.Text("oops")
+        out.Push(words.Data.Copy())
+    }
+    if line == "nonsense" {
+        out.Push(about(94, 99).Data.Copy())
+    }
+    const saying = spawn sayAll($before, $out)
+    const told = $saying.wait()
+    if line != "keys" && line != "bent" return told
+    const peer = told else {
+        return .None
+    }
+    if line == "bent" {
+        const bending = spawn sendBent($peer)
+        const bent = $bending.wait()
+        return bent
+    }
+    const changing = spawn changeKeys($peer)
+    const changed = $changing.wait()
+    changed
+}
+
+// Sends a packet that somebody changed on its way.
+task sendBent($from own peer) Option<own peer> {
+    var peer = from
+    const packet = peer.sealer.seal(withText(2, "nothing")) else {
+        return .None
+    }
+    var bent = packet
+    const last = bent.Len() - 1
+    bent.Set(last, bent.At(last) ^ 1)
+    const writing = spawn write($peer, $bent)
+    const written = $writing.wait()
+    written
+}
+
+// Changes the keys while a program runs.
+task changeKeys($from own peer) Option<own peer> {
+    const mine = serverOffer()
+    const saying = spawn say($from, mine.Copy())
+    const told = $saying.wait()
+    var held = told
+    var pending = vec.New<octets.Octets>()
+    while true {
+        const before = replace held with .None
+        const peer = before else {
+            return .None
+        }
+        const hearing = spawn listen($peer)
+        const heard = $hearing.wait()
+        const both = heard else {
+            return .None
+        }
+        const said { peer as current payload } = both
+        if payload.At(0) != 20 {
+            // This was sent before the client knew of the change.
+            pending.Push($payload)
+            held = .Some(current)
+            continue
+        }
+        const trading = spawn trade($current, mine.Copy(), $payload)
+        const traded = $trading.wait()
+        const ready = traded else {
+            return .None
+        }
+        const missed = replace pending with vec.New<octets.Octets>()
+        const catching = spawn catchUp($ready, $missed)
+        const caught = $catching.wait()
+        return caught
+    }
+    .None
+}
+
+task catchUp(
+    $from own peer,
+    $pending vec.Vec<octets.Octets>
+) Option<own peer> {
+    var peer = from
+    var left = pending
+    while !left.IsEmpty() {
+        const next = left.Remove(0) else {
+            break
+        }
+        const doing = spawn react($peer, $next)
+        const done = $doing.wait()
+        const after = done else {
+            return .None
+        }
+        peer = after
+    }
+    .Some(peer)
+}

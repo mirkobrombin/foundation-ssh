@@ -1,0 +1,178 @@
+package ssh
+
+import octets
+import std.concurrent
+import std.text
+
+// Starts programs on a server, any number at the same time. Give each task a
+// clone of it.
+@concurrent.Transferable()
+struct Handle {
+    asks Sender<begin>
+
+    // Returns another handle to the same connection.
+    fn Clone(self) Handle {
+        Handle { asks = self.asks.clone() }
+    }
+
+    // Runs a program until it ends and returns its output. It reads the `Data`
+    // of the program and nothing else.
+    fn Run(self, $program Program) Task<Result<Output, Error>> {
+        spawn run(self.Clone(), $program)
+    }
+
+    // Starts a program to speak with it while it runs.
+    fn Start(self, $program Program) Task<Result<Session, Error>> {
+        spawn start(self.Clone(), .program(program = program))
+    }
+
+    // Connects to another place from the server on, as the option `-L` of ssh
+    // does. What comes from there is in the parts `Out`.
+    fn Connect(self, host String, port u64) Task<Result<Session, Error>> {
+        const place = place { host = text.Copy(host) port = port }
+        spawn start(self.Clone(), .tunnel(place = place))
+    }
+}
+
+// A program that runs, or a connection to another place.
+@concurrent.Transferable()
+struct Session {
+    // Gives what comes from it, in order. The server has to wait when nobody
+    // takes the parts.
+    Parts Receiver<Part>
+    // Sends to it. Without it and its clones, the program hears that no more
+    // input comes.
+    Input Input
+    // Keep this as long as `Parts`. Without it the session ends, whatever the
+    // program does.
+    Life Life
+}
+
+// Keeps a session open.
+@concurrent.Transferable()
+struct Life {
+    hold Sender<bool>
+}
+
+// Sends to a program.
+@concurrent.Transferable()
+struct Input {
+    id u64
+    orders Sender<order>
+    hold Sender<bool>
+
+    // Returns another way to send to the same program.
+    fn Clone(self) Input {
+        Input {
+            id = self.id
+            orders = self.orders.clone()
+            hold = self.hold.clone()
+        }
+    }
+
+    // Sends input. Wait for it, so that not too much piles up when the program
+    // is slow.
+    fn Write(self, $data octets.Octets) Task<Result<void, Error>> {
+        spawn deliver(self.Clone(), .data(data = data))
+    }
+
+    // Tells the program that its terminal has another size.
+    fn Resize(self, columns u64, rows u64) Task<Result<void, Error>> {
+        const size = Terminal { Name = "" Columns = columns Rows = rows }
+        spawn deliver(self.Clone(), .resize(size = size))
+    }
+
+    // Sends a signal to the program, such as `TERM` or `INT`.
+    fn Signal(self, name String) Task<Result<void, Error>> {
+        spawn deliver(self.Clone(), .signal(name = text.Copy(name)))
+    }
+}
+
+// Asks the connection to do something, and waits until it is done.
+task deliver($input Input, $wish wish) Result<void, Error> {
+    const Input { id orders hold } = input
+    const Channel { sender receiver } = channel<verdict>(1)
+    const errand = errand { id = id wish = wish reply = sender }
+    const sent = orders.send(.errand(errand = errand))
+    sent else {
+        return .Err(.Gone)
+    }
+    const received = receiver.receive()
+    // Until now this input must not count as closed.
+    discard hold
+    const verdict = received else {
+        return .Err(.Gone)
+    }
+    const verdict { result } = verdict
+    result
+}
+
+task start($handle Handle, $mission mission) Result<Session, Error> {
+    const Handle { asks } = handle
+    const Channel { sender as parts receiver as taken } = channel<Part>(1)
+    const Channel { sender as feeds receiver as input } = channel<bool>(1)
+    const Channel { sender as holds receiver as life } = channel<bool>(1)
+    const Channel { sender as reply receiver as answers } =
+        channel<answered>(1)
+    const sent = asks.send(begin {
+        mission = mission
+        parts = parts
+        input = input
+        life = life
+        reply = reply
+    })
+    sent else {
+        return .Err(.Gone)
+    }
+    const received = answers.receive()
+    const answered = received else {
+        return .Err(.Gone)
+    }
+    const answered { result } = answered
+    const grant = result else reason {
+        return .Err(reason)
+    }
+    const grant { id orders } = grant
+    .Ok(Session {
+        Parts = taken
+        Input = Input { id = id orders = orders hold = feeds }
+        Life = Life { hold = holds }
+    })
+}
+
+task run($handle Handle, $program Program) Result<Output, Error> {
+    const limit = program.Limit
+    const starting = spawn start($handle, .program(program = program))
+    const started = $starting.wait()
+    const session = started else reason {
+        return .Err(reason)
+    }
+    const Session { Parts Input Life } = session
+    discard Input
+    var out = octets.New()
+    var err = octets.New()
+    while true {
+        const received = Parts.receive()
+        const part = received else {
+            break
+        }
+        match part {
+            Out(data): {
+                if data.Len() > limit - out.Len() return .Err(.TooLarge)
+                out.Add(data)
+            }
+            Err(data): {
+                if data.Len() > limit - err.Len() return .Err(.TooLarge)
+                err.Add(data)
+            }
+            End(exit): {
+                discard Life
+                return .Ok(Output { Exit = exit Out = out Err = err })
+            }
+            Failed(error): {
+                return .Err(error)
+            }
+        }
+    }
+    .Err(.Gone)
+}

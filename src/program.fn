@@ -1,0 +1,150 @@
+package ssh
+
+import octets
+import std.concurrent
+import std.text
+import vec
+
+// The terminal that a program believes to have.
+@concurrent.Transferable()
+struct Terminal {
+    // Holds the name of its kind, such as `xterm-256color`.
+    Name String
+    // Counts the signs in a line.
+    Columns u64
+    // Counts the lines.
+    Rows u64
+}
+
+// A setting in the environment of a program. Most servers take only few names,
+// such as those that start with `LC_`, and say nothing about the others.
+@concurrent.Transferable()
+struct Variable {
+    // Holds the name.
+    Name String
+    // Holds the value.
+    Value String
+}
+
+enum role {
+    command
+    shell
+    subsystem
+}
+
+// Something that runs on the server.
+@concurrent.Transferable()
+struct Program {
+    // Holds the line for the shell of the user, or the name of a subsystem.
+    Command String
+    // Holds the settings of its environment.
+    Variables vec.Vec<Variable>
+    // Holds its terminal, if it needs one. Its output has no second half then.
+    Terminal Option<Terminal>
+    // Holds what it reads first.
+    Data octets.Octets
+    // Counts the bytes that `Run` takes from each half of its output.
+    Limit usize
+    role role
+}
+
+fn newProgram(command String, role role) Program {
+    Program {
+        Command = text.Copy(command)
+        Variables = vec.New<Variable>()
+        Terminal = .None
+        Data = octets.New()
+        Limit = 16777216
+        role = role
+    }
+}
+
+// Runs a line in the shell of the user. It takes up to 16 MiB of output
+// unless `Limit` says otherwise.
+fn Command(line String) Program {
+    newProgram(line, .command)
+}
+
+// Starts the shell of the user in a terminal.
+fn Shell(columns u64, rows u64) Program {
+    var out = newProgram("", .shell)
+    out.Terminal = .Some(Terminal {
+        Name = "xterm-256color"
+        Columns = columns
+        Rows = rows
+    })
+    out
+}
+
+// Starts a service of the server by its name, such as `sftp`.
+fn Subsystem(name String) Program {
+    newProgram(name, .subsystem)
+}
+
+// Puts a word between quotes, so that the shell takes it as it is, whatever
+// is in it.
+fn Quoted(word String) String {
+    const data = octets.FromText(word)
+    var out = octets.FromText("'")
+    var at usize = 0
+    while at < data.Len() {
+        if data.At(at) == 39 {
+            out.AddText("'\\''")
+        } else {
+            out.Push(data.At(at))
+        }
+        at += 1
+    }
+    out.Push(39)
+    textOf(out)
+}
+
+// Tells how a program ended.
+enum Exit {
+    // It ended by itself with a number. Zero means that all is fine.
+    Code(number u64)
+    // It was ended by a signal, such as `KILL`.
+    Signal(name String)
+    // The server did not say. So it is with connections to other places.
+    Silent
+}
+
+fn isZero(exit Exit) bool {
+    match exit {
+        Code(number): number == 0
+        _: false
+    }
+}
+
+// Something that comes from a program.
+enum Part {
+    // Holds a piece of its output.
+    Out(data octets.Octets)
+    // Holds a piece of what it says about errors.
+    Err(data octets.Octets)
+    // Tells how it ended. This is the last one.
+    End(exit Exit)
+    // Tells why nothing more comes. This is the last one too.
+    Failed(error Error)
+}
+
+// All that came from a program.
+@concurrent.Transferable()
+struct Output {
+    // Tells how it ended.
+    Exit Exit
+    // Holds its output.
+    Out octets.Octets
+    // Holds what it said about errors.
+    Err octets.Octets
+
+    // Tells whether it ended with the number zero.
+    fn IsFine(self) bool {
+        isZero(self.Exit)
+    }
+
+    // Returns the output as a text, or nothing when it is not UTF-8.
+    fn Text(self) Option<String> {
+        self.Out.Text()
+    }
+}

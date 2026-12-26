@@ -1,0 +1,462 @@
+package ssh
+
+import octets
+import pubkey
+import sshkey
+import std.collections
+import std.text
+import stream
+
+// A way to show who one is.
+enum Way {
+    // A password. It also answers a server that asks for it in a dialogue.
+    Password(words String)
+    // A private key.
+    Key(key pubkey.PrivateKey)
+    // All keys of an agent, which signs without giving them away. Its socket
+    // is given, whose path is mostly in `SSH_AUTH_SOCK`.
+    Agent(path String)
+}
+
+fn copyWay(way Way) Way {
+    match way {
+        Password(words): .Password(words = text.Copy(words))
+        Key(key): .Key(key = key.Copy())
+        Agent(path): .Agent(path = text.Copy(path))
+    }
+}
+
+// A connection on which one thing happens after another.
+struct site {
+    line own stream.Stream
+    wire own wire
+    user String
+    // Holds what the server tells those who log in.
+    banner String
+    // Lists the ways that the server takes.
+    ways String
+    isIn bool
+}
+
+struct heard {
+    site own site
+    payload octets.Octets
+}
+
+task work(
+    $line own stream.Stream,
+    $out octets.Octets
+) Result<own stream.Stream, stream.Error> {
+    if out.IsEmpty() {
+        const reading = line.More()
+        const read = $reading.wait()
+        return read
+    }
+    const writing = line.Write($out)
+    const written = $writing.wait()
+    written
+}
+
+// Sends what is to be sent, and otherwise waits for more.
+task move($from own site) Result<own site, Error> {
+    const site { line wire user banner ways isIn } = from
+    var mine = wire
+    const out = mine.takeOut()
+    const working = spawn work($line, $out)
+    const worked = $working.wait()
+    match worked {
+        Ok(next): .Ok(own site {
+            line = next
+            wire = mine
+            user = user
+            banner = banner
+            ways = ways
+            isIn = isIn
+        })
+        Err(reason): .Err(.Network(error = reason))
+    }
+}
+
+// Waits until both sides use their new keys.
+task settle($from own site) Result<own site, Error> {
+    var site = from
+    while true {
+        const next = site.wire.next(&site.line) else reason {
+            return .Err(reason)
+        }
+        if next.IsSome() {
+            return .Err(damaged("something came before the keys"))
+        }
+        if site.wire.isReady() return .Ok(site)
+        const moving = spawn move($site)
+        const moved = $moving.wait()
+        const after = moved else reason {
+            return .Err(reason)
+        }
+        site = after
+    }
+    .Err(.Gone)
+}
+
+// Sends a message and waits for the answer.
+task ask($from own site, $payload octets.Octets) Result<heard, Error> {
+    var site = from
+    site.wire.put(payload)
+    while true {
+        const next = site.wire.next(&site.line) else reason {
+            return .Err(reason)
+        }
+        match next {
+            Some(answer): {
+                if answer.At(0) != 53 {
+                    return .Ok(heard { site = site payload = answer })
+                }
+                site.greet(answer)
+                continue
+            }
+            None: {}
+        }
+        const moving = spawn move($site)
+        const moved = $moving.wait()
+        const after = moved else reason {
+            return .Err(reason)
+        }
+        site = after
+    }
+    .Err(.Gone)
+}
+
+methods site {
+    // Keeps what the server tells everyone.
+    fn greet(&self, payload octets.Octets) void {
+        // So much no server has to say.
+        if text.ByteLen(self.banner) > 65536 return
+        var from = sshkey.NewReader(payload.Part(1, payload.Len()))
+        const words = from.Bytes() else {
+            return
+        }
+        self.banner += textOf(words)
+    }
+
+    // Starts a request to log in with a method.
+    fn wants(self, method String) sshkey.Writer {
+        var out = sshkey.NewWriter()
+        out.Byte(50)
+        out.Text(self.user)
+        out.Text("ssh-connection")
+        out.Text(method)
+        out
+    }
+
+    // Reads the answer to such a request. Gives false when it is another one.
+    fn judge(&self, payload octets.Octets) bool {
+        const kind = payload.At(0)
+        if kind == 52 {
+            self.isIn = true
+            return true
+        }
+        if kind != 51 return false
+        var from = sshkey.NewReader(payload.Part(1, payload.Len()))
+        const ways = from.Text() else {
+            return true
+        }
+        // When one way is not enough, the others are listed here.
+        self.ways = ways
+        true
+    }
+
+    // Tells whether another try makes sense.
+    fn takes(self, method String) bool {
+        !self.isIn && isListed(self.ways, method)
+    }
+}
+
+// Shows the server who one is, in one way after another.
+task login(
+    $from own site,
+    $ways own collections.Queue<Way>
+) Result<own site, Error> {
+    var opening = sshkey.NewWriter()
+    opening.Byte(5)
+    opening.Text("ssh-userauth")
+    const starting = spawn ask($from, opening.Data.Copy())
+    const started = $starting.wait()
+    const both = started else reason {
+        return .Err(reason)
+    }
+    const heard { site as begun payload } = both
+    if payload.At(0) != 6 {
+        return .Err(damaged("it lets nobody log in"))
+    }
+    // This asks which ways there are.
+    const none = begun.wants("none").Data.Copy()
+    const trying = spawn attempt($begun, $none)
+    const tried = $trying.wait()
+    const first = tried else reason {
+        return .Err(reason)
+    }
+    var site = first
+    var left = ways
+    while !site.isIn {
+        const way = left.Dequeue() else {
+            break
+        }
+        const going = spawn goOneWay($site, $way)
+        const gone = $going.wait()
+        const after = gone else reason {
+            return .Err(reason)
+        }
+        site = after
+    }
+    if !site.isIn return .Err(.Login(ways = text.Copy(site.ways)))
+    .Ok(site)
+}
+
+// Sends one request to log in that has a plain answer.
+task attempt(
+    $from own site,
+    $payload octets.Octets
+) Result<own site, Error> {
+    const asking = spawn ask($from, $payload)
+    const asked = $asking.wait()
+    const both = asked else reason {
+        return .Err(reason)
+    }
+    const heard { site payload as answer } = both
+    var after = site
+    if !after.judge(answer) && answer.At(0) != 60 {
+        return .Err(damaged("its answer to the login makes no sense"))
+    }
+    .Ok(after)
+}
+
+task goOneWay($from own site, $way Way) Result<own site, Error> {
+    match way {
+        Password(words): {
+            const going = spawn sayPassword($from, $words)
+            const gone = $going.wait()
+            return gone
+        }
+        Key(key): {
+            if !from.takes("publickey") return .Ok(from)
+            const payload = signedRequest(from, key) else reason {
+                return .Err(.Refused(reason = sshkey.Reason(reason)))
+            }
+            const going = spawn attempt($from, $payload)
+            const gone = $going.wait()
+            return gone
+        }
+        Agent(path): {
+            if !from.takes("publickey") return .Ok(from)
+            const going = spawn askAgent($from, $path)
+            const gone = $going.wait()
+            return gone
+        }
+    }
+}
+
+task sayPassword(
+    $from own site,
+    $words String
+) Result<own site, Error> {
+    var site = from
+    if site.takes("password") {
+        var request = site.wants("password")
+        request.Bool(false)
+        request.Text(words)
+        const going = spawn attempt($site, request.Data.Copy())
+        const gone = $going.wait()
+        const after = gone else reason {
+            return .Err(reason)
+        }
+        site = after
+    }
+    if !site.takes("keyboard-interactive") return .Ok(site)
+    const talking = spawn converse($site, $words)
+    const talked = $talking.wait()
+    talked
+}
+
+// Answers the questions of a server. The password answers those that hide
+// what is typed.
+task converse($from own site, $words String) Result<own site, Error> {
+    var request = from.wants("keyboard-interactive")
+    request.Text("")
+    request.Text("")
+    var site = from
+    var payload = request.Data.Copy()
+    var rounds = 0
+    while rounds < 8 {
+        const asking = spawn ask($site, $payload)
+        const asked = $asking.wait()
+        const both = asked else reason {
+            return .Err(reason)
+        }
+        const heard { site as next payload as answer } = both
+        site = next
+        if site.judge(answer) return .Ok(site)
+        const reply = replyTo(answer, words) else {
+            return .Err(damaged("its questions make no sense"))
+        }
+        payload = reply
+        rounds += 1
+    }
+    .Err(damaged("its questions have no end"))
+}
+
+fn replyTo(payload octets.Octets, words String) Option<octets.Octets> {
+    if payload.At(0) != 60 return .None
+    var from = sshkey.NewReader(payload.Part(1, payload.Len()))
+    var skipped = 0
+    while skipped < 3 {
+        const part = from.Bytes() else {
+            return .None
+        }
+        discard part
+        skipped += 1
+    }
+    const count = from.Number() else {
+        return .None
+    }
+    var out = sshkey.NewWriter()
+    out.Byte(61)
+    out.Number(count)
+    var at u64 = 0
+    while at < count {
+        const question = from.Bytes() else {
+            return .None
+        }
+        const isShown = from.Bool() else {
+            return .None
+        }
+        if isShown || question.IsEmpty() {
+            out.Text("")
+        } else {
+            out.Text(words)
+        }
+        at += 1
+    }
+    .Some(out.Data.Copy())
+}
+
+// Picks the signature for a kind of key. For RSA the server may name what it
+// knows.
+fn methodFor(kind String, known String) String {
+    if kind != "ssh-rsa" return text.Copy(kind)
+    if known != "" && !isListed(known, "rsa-sha2-512") {
+        return "rsa-sha2-256"
+    }
+    "rsa-sha2-512"
+}
+
+// Returns what is signed to show that one holds a key.
+fn challenge(
+    session octets.Octets,
+    payload octets.Octets
+) octets.Octets {
+    var out = sshkey.NewWriter()
+    out.Bytes(session)
+    out.Data.Add(payload)
+    out.Data.Copy()
+}
+
+fn keyRequest(
+    site site,
+    method String,
+    blob octets.Octets,
+    isSigned bool
+) octets.Octets {
+    var out = site.wants("publickey")
+    out.Bool(isSigned)
+    out.Text(method)
+    out.Bytes(blob)
+    out.Data.Copy()
+}
+
+fn signedRequest(
+    site site,
+    key pubkey.PrivateKey
+) Result<octets.Octets, sshkey.Error> {
+    const kind = sshkey.NameOf(key.Public()) else reason {
+        return .Err(reason)
+    }
+    const blob = sshkey.Blob(key.Public()) else reason {
+        return .Err(reason)
+    }
+    const method = methodFor(kind, site.wire.signatures)
+    const payload = keyRequest(site, method, blob, true)
+    const said = challenge(site.wire.session, payload)
+    const signature = sshkey.Sign(key, method, said) else reason {
+        return .Err(reason)
+    }
+    .Ok(withSignature(payload, signature))
+}
+
+fn withSignature(
+    payload octets.Octets,
+    signature octets.Octets
+) octets.Octets {
+    var out = sshkey.NewWriter()
+    out.Data.Add(payload)
+    out.Bytes(signature)
+    out.Data.Copy()
+}
+
+// Lets an agent sign, with each of its keys that the server would take.
+task askAgent($from own site, $path String) Result<own site, Error> {
+    var site = from
+    const listing = spawn agentKeys(text.Copy(path))
+    const listed = $listing.wait()
+    var keys = listed
+    var tries = 0
+    // Servers end the connection when somebody tries too many.
+    while site.takes("publickey") && tries < 20 {
+        const blob = keys.Pop() else {
+            break
+        }
+        tries += 1
+        const kind = kindIn(blob) else {
+            continue
+        }
+        const method = methodFor(kind, site.wire.signatures)
+        const question = keyRequest(site, method, blob, false)
+        const asking = spawn ask($site, $question)
+        const asked = $asking.wait()
+        const both = asked else reason {
+            return .Err(reason)
+        }
+        const heard { site as next payload as answer } = both
+        site = next
+        if site.judge(answer) || answer.At(0) != 60 {
+            continue
+        }
+        const payload = keyRequest(site, method, blob, true)
+        const said = challenge(site.wire.session, payload)
+        const flags = flagsOf(method)
+        const signing = spawn agentSign(text.Copy(path), $blob, $said, flags)
+        const signed = $signing.wait()
+        const signature = signed else {
+            continue
+        }
+        const whole = withSignature(payload, signature)
+        const trying = spawn attempt($site, $whole)
+        const tried = $trying.wait()
+        const after = tried else reason {
+            return .Err(reason)
+        }
+        site = after
+    }
+    .Ok(site)
+}
+
+fn kindIn(blob octets.Octets) Option<String> {
+    var from = sshkey.NewReader(blob.Copy())
+    from.Text()
+}
+
+// Tells the agent which digest RSA has to use.
+fn flagsOf(method String) u64 {
+    if method == "rsa-sha2-256" return 2
+    if method == "rsa-sha2-512" return 4
+    0
+}

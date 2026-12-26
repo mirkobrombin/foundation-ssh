@@ -1,0 +1,75 @@
+package ssh
+
+import pubkey
+import sshkey
+import std.text
+import stream
+
+// Tells why something did not work.
+enum Error {
+    // The connection failed.
+    Network(error stream.Error)
+    // The server is not among the known ones. Compare the fingerprint of its
+    // key with that of the real one, add it to `Hosts`, and try again.
+    Stranger(key pubkey.PublicKey)
+    // The server has another key than the known one, or one that nobody shall
+    // trust any more. Someone may stand in between.
+    Changed(key pubkey.PublicKey)
+    // The server takes none of the ways to log in. It names those that it
+    // would take, such as `publickey,password`.
+    Login(ways String)
+    // Both sides have no method in common, for the purpose given.
+    Mismatch(purpose String)
+    // The server does not do what was asked, for the reason given.
+    Refused(reason String)
+    // The server ended the connection, for the reason given.
+    Ended(reason String)
+    // The server does not speak SSH as it should, for the reason given.
+    Damaged(reason String)
+    // There is more output than allowed.
+    TooLarge
+    // The connection or the session is over.
+    Gone
+}
+
+// Returns an error in words.
+fn Reason(error Error) String {
+    match error {
+        Network(error): stream.Reason(error)
+        Stranger(key): "nobody knows this server: " + printOf(key)
+        Changed(key): "the server has another key now: " + printOf(key)
+        Login(ways): "cannot log in, the server takes " + ways
+        Mismatch(purpose): "the server knows no " + purpose + " known here"
+        Refused(reason): "the server refuses: " + reason
+        Ended(reason): "the server ended the connection: " + reason
+        Damaged(reason): "the server is wrong: " + reason
+        TooLarge: "the output is too large"
+        Gone: "it is over"
+    }
+}
+
+fn printOf(key pubkey.PublicKey) String {
+    const print = sshkey.Fingerprint(key) else {
+        return "a key without a name"
+    }
+    print
+}
+
+fn copyError(error Error) Error {
+    match error {
+        Network(error): .Network(error = stream.CopyError(error))
+        Stranger(key): .Stranger(key = key.Copy())
+        Changed(key): .Changed(key = key.Copy())
+        Login(ways): .Login(ways = text.Copy(ways))
+        Mismatch(purpose): .Mismatch(purpose = text.Copy(purpose))
+        Refused(reason): .Refused(reason = text.Copy(reason))
+        Ended(reason): .Ended(reason = text.Copy(reason))
+        Damaged(reason): .Damaged(reason = text.Copy(reason))
+        TooLarge: .TooLarge
+        Gone: .Gone
+    }
+}
+
+fn damaged(reason String) Error {
+    .Damaged(reason = text.Copy(reason))
+}

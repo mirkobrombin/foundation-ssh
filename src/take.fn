@@ -1,0 +1,321 @@
+package ssh
+
+import octets
+import sshkey
+import stream
+
+// What comes from the server.
+methods desk {
+    // Takes all messages that have come. Returns why the connection cannot go
+    // on when something is wrong.
+    fn take(&self, &line stream.Stream) Option<Error> {
+        while true {
+            const next = self.wire.next(&line) else reason {
+                return .Some(reason)
+            }
+            const payload = next else {
+                return .None
+            }
+            var from = sshkey.NewReader(payload.Part(1, payload.Len()))
+            const isFine = self.heed(payload.At(0), &from)
+            if !isFine return .Some(damaged("a message makes no sense"))
+        }
+        .None
+    }
+
+    // Does what one message asks for. Gives false when it is damaged.
+    fn heed(&self, kind u64, &from sshkey.Reader) bool {
+        if kind == 80 return self.heedGlobal(&from)
+        if kind == 90 return self.heedOpen(&from)
+        // These answer the question for a sign of life.
+        if kind == 81 || kind == 82 return true
+        if kind < 91 || kind > 100 {
+            self.wire.wonder()
+            return true
+        }
+        const id = from.Number() else {
+            return false
+        }
+        const found = self.lift(id) else {
+            // It is not open any more, or never was.
+            return false
+        }
+        var lane = found
+        const isFine = self.heedLane(kind, &lane, &from)
+        self.lower($lane)
+        isFine
+    }
+
+    fn heedGlobal(&self, &from sshkey.Reader) bool {
+        const name = from.Bytes() else {
+            return false
+        }
+        const isAsking = from.Bool() else {
+            return false
+        }
+        if isAsking {
+            var out = sshkey.NewWriter()
+            out.Byte(82)
+            self.wire.put(out.Data)
+        }
+        !name.IsEmpty()
+    }
+
+    // The server may not open channels here.
+    fn heedOpen(&self, &from sshkey.Reader) bool {
+        const name = from.Bytes() else {
+            return false
+        }
+        const there = from.Number() else {
+            return false
+        }
+        var out = about(92, there)
+        out.Number(1)
+        out.Text("nobody asked for this")
+        out.Text("")
+        self.wire.put(out.Data)
+        !name.IsEmpty()
+    }
+
+    fn heedLane(
+        &self,
+        kind u64,
+        &lane lane,
+        &from sshkey.Reader
+    ) bool {
+        if lane.isClosed return false
+        if kind == 91 return self.opened(&lane, &from)
+        if kind == 92 return self.denied(&lane, &from)
+        lane.isOpen && self.heedOpenLane(kind, &lane, &from)
+    }
+
+    fn heedOpenLane(
+        &self,
+        kind u64,
+        &lane lane,
+        &from sshkey.Reader
+    ) bool {
+        if kind == 93 return self.widen(&lane, &from)
+        if kind == 94 || kind == 95 return self.heedData(kind, &lane, &from)
+        // The end of the output says nothing that `End` does not say.
+        if kind == 96 return true
+        if kind == 97 {
+            self.heedClose(&lane)
+            return true
+        }
+        if kind == 98 return self.heedRequest(&lane, &from)
+        self.heedAnswer(kind == 99, &lane)
+    }
+
+    // Starts the program, now that there is a channel.
+    fn opened(&self, &lane lane, &from sshkey.Reader) bool {
+        const there = from.Number() else {
+            return false
+        }
+        const window = from.Number() else {
+            return false
+        }
+        const most = from.Number() else {
+            return false
+        }
+        if lane.isOpen || most == 0 return false
+        lane.isOpen = true
+        lane.there = there
+        lane.window = window
+        lane.most = usize.From(most)
+        // More than this no server has to take.
+        if lane.most > 32000 {
+            lane.most = 32000
+        }
+        // The task that asked may have gone in the meantime.
+        if lane.isLeft {
+            self.close(&lane)
+            return true
+        }
+        const mission = replace lane.mission with .done
+        match mission {
+            program(program): {
+                lane.steps = self.launch(program, there)
+                lane.body = program.Data.Copy()
+            }
+            _: self.grant(&lane)
+        }
+        true
+    }
+
+    // Asks for the program and returns how many answers will come.
+    fn launch(&self, program Program, there u64) u64 {
+        program.Variables.Each(
+            fn(at usize, one Variable) void capture(&self, there) {
+                var out = about(98, there)
+                out.Text("env")
+                out.Bool(false)
+                out.Text(one.Name)
+                out.Text(one.Value)
+                self.wire.put(out.Data)
+            }
+        )
+        var steps u64 = 1
+        const words = terminalWords(program.Terminal)
+        if !words.IsEmpty() {
+            steps = 2
+            var out = about(98, there)
+            out.Text("pty-req")
+            out.Bool(true)
+            out.Data.Add(words)
+            self.wire.put(out.Data)
+        }
+        var out = about(98, there)
+        match program.role {
+            command: {
+                out.Text("exec")
+                out.Bool(true)
+                out.Text(program.Command)
+            }
+            shell: {
+                out.Text("shell")
+                out.Bool(true)
+            }
+            subsystem: {
+                out.Text("subsystem")
+                out.Bool(true)
+                out.Text(program.Command)
+            }
+        }
+        self.wire.put(out.Data)
+        steps
+    }
+
+    fn grant(&self, &lane lane) void {
+        const grant = grant { id = lane.id orders = self.orders.clone() }
+        self.decide(&lane, .Ok(grant))
+    }
+
+    fn denied(&self, &lane lane, &from sshkey.Reader) bool {
+        if lane.isOpen return false
+        const code = from.Number() else {
+            return false
+        }
+        const words = from.Bytes() else {
+            return false
+        }
+        var reason = textOf(words)
+        if reason == "" {
+            reason = "there is no channel"
+            if code == 1 {
+                reason = "this is not allowed"
+            }
+        }
+        self.decide(&lane, .Err(.Refused(reason = reason)))
+        self.finish(&lane, .Failed(error = .Gone))
+        true
+    }
+
+    fn widen(&self, &lane lane, &from sshkey.Reader) bool {
+        const more = from.Number() else {
+            return false
+        }
+        lane.window += more
+        lane.window <= 4294967295
+    }
+
+    fn heedData(&self, kind u64, &lane lane, &from sshkey.Reader) bool {
+        var isOut = true
+        if kind == 95 {
+            const which = from.Number() else {
+                return false
+            }
+            isOut = false
+            // There is no other one.
+            if which != 1 return false
+        }
+        const data = from.Bytes() else {
+            return false
+        }
+        if data.Len() > lane.room return false
+        lane.room -= data.Len()
+        if data.IsEmpty() || lane.isCloseSent return true
+        if lane.isDeaf {
+            lane.owed += data.Len()
+            self.wide(&lane)
+            return true
+        }
+        if isOut {
+            self.give(&lane, .Out(data = data))
+        } else {
+            self.give(&lane, .Err(data = data))
+        }
+        true
+    }
+
+    fn heedClose(&self, &lane lane) void {
+        if !lane.isCloseSent {
+            lane.isCloseSent = true
+            self.wire.put(about(97, lane.there).Data)
+        }
+        const words = "it ended before the program has started"
+        self.decide(&lane, .Err(.Refused(reason = words)))
+        const exit = replace lane.exit with .Silent
+        self.finish(&lane, .End(exit = exit))
+    }
+
+    fn heedRequest(&self, &lane lane, &from sshkey.Reader) bool {
+        const name = from.Text() else {
+            return false
+        }
+        const isAsking = from.Bool() else {
+            return false
+        }
+        if name == "exit-status" {
+            const code = from.Number() else {
+                return false
+            }
+            lane.exit = .Code(number = code)
+        }
+        if name == "exit-signal" {
+            const signal = from.Text() else {
+                return false
+            }
+            lane.exit = .Signal(name = signal)
+        }
+        if isAsking && !lane.isCloseSent {
+            self.wire.put(about(100, lane.there).Data)
+        }
+        true
+    }
+
+    // Hears whether the terminal and the program are there.
+    fn heedAnswer(&self, isFine bool, &lane lane) bool {
+        if lane.steps == 0 return false
+        lane.steps -= 1
+        if !isFine {
+            var reason = "it does not start the program"
+            if lane.steps > 0 {
+                reason = "there is no terminal"
+            }
+            self.decide(&lane, .Err(.Refused(reason = reason)))
+            self.close(&lane)
+            return true
+        }
+        if lane.steps == 0 {
+            self.grant(&lane)
+        }
+        true
+    }
+}
+
+// Returns what the server must know about a terminal, or nothing without one.
+fn terminalWords(from Option<Terminal>) octets.Octets {
+    match from {
+        Some(terminal): {
+            var out = sshkey.NewWriter()
+            out.Text(terminal.Name)
+            out.Data.Add(sizeWords(terminal))
+            // There are no modes, only the zero that ends their list.
+            out.Number(1)
+            out.Byte(0)
+            return out.Data.Copy()
+        }
+        None: octets.New()
+    }
+}

@@ -1,0 +1,482 @@
+package ssh
+
+import octets
+import sshkey
+import std.collections
+import vec
+
+// Something for a task that waits.
+enum delivery {
+    part(gift gift)
+    verdict(sentence sentence)
+    grant(pass pass)
+    // Holds a task that is about to end.
+    rest(helper Task<void>)
+}
+
+struct gift {
+    to Sender<Part>
+    part Part
+}
+
+struct sentence {
+    to Sender<verdict>
+    verdict verdict
+}
+
+struct pass {
+    to Sender<answered>
+    answered answered
+}
+
+// A place for a channel. It is empty while something works on the channel.
+struct seat {
+    id u64
+    lane Option<own lane>
+}
+
+// Counts the bytes that may come on a channel before they are taken.
+fn windowSize() usize {
+    2097152
+}
+
+// All that is known about the channels of a connection. It never waits and
+// never touches the network, like `wire` below it.
+struct desk {
+    wire own wire
+    orders Sender<order>
+    ready own collections.Queue<delivery>
+    seats vec.Vec<seat>
+    nextId u64
+    // Tells that nobody can ask for channels any more.
+    isLeaving bool
+    // Tells that more could be sent at once.
+    isFlowing bool
+}
+
+fn newDesk($wire own wire, $orders Sender<order>) desk {
+    desk {
+        wire = wire
+        orders = orders
+        ready = collections.NewQueue<delivery>()
+        seats = vec.New<seat>()
+        nextId = 0
+        isLeaving = false
+        isFlowing = false
+    }
+}
+
+methods desk {
+    fn placeOf(self, id u64) Option<usize> {
+        var out Option<usize> = .None
+        self.seats.Each(fn(at usize, one seat) void capture(id, &out) {
+            if one.id == id {
+                out = .Some(at)
+            }
+        })
+        out
+    }
+
+    fn lift(&self, id u64) Option<own lane> {
+        const at = self.placeOf(id) else {
+            return .None
+        }
+        var out Option<own lane> = .None
+        discard self.seats.Edit(at, fn(&one seat) void capture(&out) {
+            out = replace one.lane with .None
+        })
+        out
+    }
+
+    // Puts a channel back, or lets it go when it is over for both sides and
+    // for the tasks here.
+    fn lower(&self, $lane own lane) void {
+        var one = lane
+        const place = self.placeOf(one.id) else {
+            return
+        }
+        if one.isReady() {
+            self.isFlowing = true
+        }
+        one.dismiss()
+        if one.isClosed && one.helpers == 0 {
+            while !one.tasks.IsEmpty() {
+                const helper = one.tasks.Pop() else {
+                    break
+                }
+                self.ready.Enqueue(.rest(helper = helper))
+            }
+            discard self.seats.Remove(place)
+            return
+        }
+        var held Option<own lane> = .Some(one)
+        discard self.seats.Edit(place, fn(&seat seat) void capture(&held) {
+            seat.lane = replace held with .None
+        })
+    }
+
+    // Tells whether no channel is open.
+    fn isIdling(self) bool {
+        self.openCount() == 0
+    }
+
+    fn openCount(self) u64 {
+        var count u64 = 0
+        self.seats.Each(fn(at usize, one seat) void capture(&count) {
+            if isLive(one.lane) {
+                count += 1
+            }
+        })
+        count
+    }
+
+    // Tells whether all is over.
+    fn isDone(self) bool {
+        self.isLeaving && self.isIdling()
+    }
+
+    // Asks the server for a channel.
+    fn begin(&self, $begin begin) void {
+        const id = self.nextId
+        self.nextId = (id + 1) % 4294967296
+        const begin { mission parts input life reply } = begin
+        const Channel { sender as brings receiver as events } =
+            channel<Part>(18446744073709551615)
+        const Channel { sender as inputStop receiver as inputEnd } =
+            channel<bool>(1)
+        const Channel { sender as lifeStop receiver as lifeEnd } =
+            channel<bool>(1)
+        const Channel { sender as pumpStop receiver as pumpEnd } =
+            channel<bool>(1)
+        const last = order.finish(id = id)
+        const gone = order.leave(id = id)
+        const orders = self.orders.clone()
+        var tasks = vec.New<Task<void>>()
+        tasks.Push(spawn watch($input, $inputEnd, $last, orders.clone()))
+        tasks.Push(spawn watch($life, $lifeEnd, $gone, orders.clone()))
+        tasks.Push(spawn pump(id, $events, $parts, $pumpEnd, $orders))
+        var out = sshkey.NewWriter()
+        out.Byte(90)
+        out.Text(kindOf(mission))
+        out.Number(id)
+        out.Number(u64.From(windowSize()))
+        out.Number(32768)
+        out.Data.Add(placeWords(mission))
+        self.wire.put(out.Data)
+        self.seats.Push(seat { id = id lane = .Some(own lane {
+                id = id
+                there = 0
+                mission = mission
+                reply = .Some(reply)
+                steps = 0
+                events = .Some(brings)
+                window = 0
+                most = 0
+                room = windowSize()
+                owed = 0
+                body = octets.New()
+                at = 0
+                replies = vec.New<Sender<verdict>>()
+                exit = .Silent
+                isOpen = false
+                isLeft = false
+                isEnding = false
+                isEndSent = false
+                isCloseSent = false
+                isClosed = false
+                isDeaf = false
+                helpers = 3
+                inputStop = .Some(inputStop)
+                lifeStop = .Some(lifeStop)
+                pumpStop = .Some(pumpStop)
+                tasks = tasks
+            }) })
+    }
+
+    // Does what a task wants.
+    fn obey(&self, $order order) void {
+        match order {
+            errand(errand): self.run($errand)
+            took(meal): self.adjust(meal)
+            finish(id): self.release(id, 0)
+            leave(id): self.release(id, 1)
+            pumped(id): self.release(id, 2)
+        }
+    }
+
+    // Goes on without one of the tasks of a channel.
+    fn release(&self, id u64, which u64) void {
+        const found = self.lift(id) else {
+            return
+        }
+        var lane = found
+        lane.helpers -= 1
+        if which == 0 {
+            lane.isEnding = true
+        }
+        if which == 1 {
+            lane.isLeft = true
+            self.close(&lane)
+        }
+        if which == 2 {
+            lane.isDeaf = true
+        }
+        self.lower($lane)
+    }
+
+    // Tells the server that this side is done with a channel.
+    fn close(&self, &lane lane) void {
+        // One that is not open yet is closed when it opens.
+        if !lane.isOpen || lane.isCloseSent return
+        lane.isCloseSent = true
+        const there = lane.there
+        self.wire.put(about(97, there).Data)
+        self.answerAll(&lane, .Gone)
+    }
+
+    fn adjust(&self, meal meal) void {
+        const found = self.lift(meal.id) else {
+            return
+        }
+        var lane = found
+        lane.owed += meal.size
+        self.wide(&lane)
+        self.lower($lane)
+    }
+
+    // Lets more come when enough was taken.
+    fn wide(&self, &lane lane) void {
+        if lane.owed >= windowSize() / 4 && !lane.isCloseSent {
+            const owed = lane.owed
+            var out = about(93, lane.there)
+            out.Number(u64.From(owed))
+            self.wire.put(out.Data)
+            lane.room += owed
+            lane.owed = 0
+        }
+    }
+
+    fn run(&self, $errand errand) void {
+        const errand { id wish reply } = errand
+        const found = self.lift(id) else {
+            self.tell($reply, .Err(.Gone))
+            return
+        }
+        var lane = found
+        if lane.isCloseSent || lane.isClosed || lane.isEnding {
+            self.tell($reply, .Err(.Gone))
+            self.lower($lane)
+            return
+        }
+        match wish {
+            data(data): {
+                lane.body.Add(data)
+                if lane.at < lane.body.Len() {
+                    lane.replies.Push($reply)
+                } else {
+                    self.tell($reply, .Ok)
+                }
+            }
+            resize(size): {
+                const there = lane.there
+                self.request(there, "window-change", sizeWords(size))
+                self.tell($reply, .Ok)
+            }
+            signal(name): {
+                var words = sshkey.NewWriter()
+                words.Text(name)
+                const there = lane.there
+                self.request(there, "signal", words.Data)
+                self.tell($reply, .Ok)
+            }
+        }
+        self.lower($lane)
+    }
+
+    // Sends a request that nobody answers.
+    fn request(&self, there u64, name String, words octets.Octets) void {
+        var out = about(98, there)
+        out.Text(name)
+        out.Bool(false)
+        out.Data.Add(words)
+        self.wire.put(out.Data)
+    }
+
+    fn tell(&self, $to Sender<verdict>, $result Result<void, Error>) void {
+        const verdict = verdict { result = result }
+        self.ready.Enqueue(
+            .verdict(sentence = sentence { to = to verdict = verdict })
+        )
+    }
+
+    fn give(&self, &lane lane, $part Part) void {
+        const held = replace lane.events with .None
+        const events = held else {
+            return
+        }
+        const gift = gift { to = events.clone() part = part }
+        lane.events = .Some(events)
+        self.ready.Enqueue(.part(gift = gift))
+    }
+
+    // Answers the task that asked for a channel.
+    fn decide(&self, &lane lane, $result Result<grant, Error>) void {
+        const answered = answered { result = result }
+        const held = replace lane.reply with .None
+        const reply = held else {
+            return
+        }
+        self.ready.Enqueue(
+            .grant(pass = pass { to = reply answered = answered })
+        )
+    }
+
+    // Answers all tasks that wait until their bytes are on the way.
+    fn answerAll(&self, &lane lane, reason Error) void {
+        while !lane.replies.IsEmpty() {
+            const reply = lane.replies.Pop() else {
+                return
+            }
+            self.tell($reply, .Err(copyError(reason)))
+        }
+    }
+
+    // Moves data out, one packet of each channel in turn, until there is
+    // enough for one time.
+    fn flow(&self) void {
+        self.wire.refresh()
+        // While the keys change, all would only pile up.
+        if !self.wire.isReady() return
+        while self.isFlowing && self.wire.out.Len() < 262144 {
+            self.isFlowing = false
+            var ids = vec.NewWords()
+            self.seats.Each(fn(at usize, one seat) void capture(&ids) {
+                ids.Push(one.id)
+            })
+            var at usize = 0
+            while at < ids.Len() {
+                self.push(ids.At(at))
+                at += 1
+            }
+        }
+    }
+
+    // Sends one packet of a channel.
+    fn push(&self, id u64) void {
+        const found = self.lift(id) else {
+            return
+        }
+        var lane = found
+        if !lane.isReady() {
+            self.lower($lane)
+            return
+        }
+        if lane.at < lane.body.Len() {
+            var out = about(94, lane.there)
+            out.Bytes(lane.cut())
+            self.wire.put(out.Data)
+        }
+        if lane.body.IsEmpty() {
+            while !lane.replies.IsEmpty() {
+                const reply = lane.replies.Pop() else {
+                    break
+                }
+                self.tell($reply, .Ok)
+            }
+            if lane.isEnding {
+                lane.isEndSent = true
+                self.wire.put(about(96, lane.there).Data)
+            }
+        }
+        self.lower($lane)
+    }
+
+    // Asks for a sign of life.
+    fn ping(&self) void {
+        var out = sshkey.NewWriter()
+        out.Byte(80)
+        out.Text("keepalive@openssh.com")
+        out.Bool(true)
+        self.wire.put(out.Data)
+    }
+
+    // Ends all channels, for the connection is over.
+    fn die(&self, reason Error) void {
+        self.isLeaving = true
+        var ids = vec.NewWords()
+        self.seats.Each(fn(at usize, one seat) void capture(&ids) {
+            ids.Push(one.id)
+        })
+        var at usize = 0
+        while at < ids.Len() {
+            match self.lift(ids.At(at)) {
+                Some(found): {
+                    var lane = found
+                    self.finish(&lane, .Failed(error = copyError(reason)))
+                    self.decide(&lane, .Err(copyError(reason)))
+                    self.lower($lane)
+                }
+                None: {}
+            }
+            at += 1
+        }
+    }
+
+    // Gives the last part of a channel that is closed.
+    fn finish(&self, &lane lane, $last Part) void {
+        if lane.isClosed return
+        lane.isClosed = true
+        self.answerAll(&lane, .Gone)
+        self.give(&lane, $last)
+        lane.events = .None
+    }
+}
+
+fn kindOf(mission mission) String {
+    match mission {
+        program(program): "session"
+        _: "direct-tcpip"
+    }
+}
+
+// Returns what the server must know about the place to connect to.
+fn placeWords(mission mission) octets.Octets {
+    match mission {
+        tunnel(place): {
+            var out = sshkey.NewWriter()
+            out.Text(place.host)
+            out.Number(place.port)
+            // Here stands who asked for it, which is this program.
+            out.Text("127.0.0.1")
+            out.Number(0)
+            return out.Data.Copy()
+        }
+        _: octets.New()
+    }
+}
+
+// One that nobody uses any more does not count, for a server may keep it until
+// its program ends.
+fn isLive(held Option<own lane>) bool {
+    match held {
+        Some(lane): !lane.isClosed && !lane.isCloseSent
+        None: false
+    }
+}
+
+// Starts a message about a channel.
+fn about(kind u64, there u64) sshkey.Writer {
+    var out = sshkey.NewWriter()
+    out.Byte(kind)
+    out.Number(there)
+    out
+}
+
+fn sizeWords(size Terminal) octets.Octets {
+    var out = sshkey.NewWriter()
+    out.Number(size.Columns)
+    out.Number(size.Rows)
+    out.Number(0)
+    out.Number(0)
+    out.Data.Copy()
+}

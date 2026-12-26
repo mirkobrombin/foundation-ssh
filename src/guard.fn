@@ -1,0 +1,332 @@
+package ssh
+
+import crypto
+import kdf
+import octets
+import std.bytes
+import std.text
+import stream
+
+// How packets are protected.
+enum shape {
+    // Not at all, as at the start.
+    bare
+    // AES in Galois mode, which needs no code of its own.
+    galois
+    // AES in counter mode, with a code over what is sent.
+    sealed
+    // The same with a code over what is meant, as old servers want it.
+    signed
+}
+
+// What both sides agreed on for one direction.
+struct armour {
+    shape shape
+    keySize usize
+    startSize usize
+    digest kdf.Digest
+    codeSize usize
+}
+
+fn armourOf(cipher String, code String) armour {
+    var out = armour {
+        shape = .galois
+        keySize = 16
+        startSize = 12
+        digest = .SHA256
+        codeSize = 16
+    }
+    if text.StartsWith(cipher, "aes256") {
+        out.keySize = 32
+    }
+    if text.Contains(cipher, "gcm") return out
+    out.startSize = 16
+    out.shape = .signed
+    if text.Contains(code, "-etm@") {
+        out.shape = .sealed
+    }
+    out.codeSize = 32
+    if text.StartsWith(code, "hmac-sha2-512") {
+        out.digest = .SHA512
+        out.codeSize = 64
+    }
+    out
+}
+
+fn bareArmour() armour {
+    armour {
+        shape = .bare
+        keySize = 0
+        startSize = 0
+        digest = .SHA256
+        codeSize = 0
+    }
+}
+
+// Protects the packets of one direction.
+struct guard {
+    armour armour
+    key octets.Octets
+    // Holds what the next packet starts with. It counts up.
+    start octets.Octets
+    codeKey octets.Octets
+    // Counts the packets.
+    count u64
+    // Holds the start of a packet that was opened before the rest came.
+    first octets.Octets
+}
+
+fn bareGuard() guard {
+    guard {
+        armour = bareArmour()
+        key = octets.New()
+        start = octets.New()
+        codeKey = octets.New()
+        count = 0
+        first = octets.New()
+    }
+}
+
+// Adds to a number that stands in the last eight bytes of a start. Those before
+// them take what does not fit.
+fn countUp(&start octets.Octets, more u64) void {
+    const size = start.Len()
+    const low = start.Big(size - 8, 8)
+    const room = largest() - low
+    if more <= room {
+        start.SetBig(size - 8, low + more, 8)
+        return
+    }
+    start.SetBig(size - 8, more - room - 1, 8)
+    // With Galois mode only the last eight bytes count.
+    if size < 16 return
+    const high = start.Big(0, 8)
+    if high == largest() {
+        start.SetBig(0, 0, 8)
+        return
+    }
+    start.SetBig(0, high + 1, 8)
+}
+
+fn largest() u64 {
+    18446744073709551615
+}
+
+methods guard {
+    fn next(&self) void {
+        self.count = (self.count + 1) % 4294967296
+    }
+
+    // Tells whether the size of a packet is part of what is encrypted.
+    fn isSizeHidden(self) bool {
+        self.armour.shape == .bare || self.armour.shape == .signed
+    }
+
+    // Puts a packet together and protects it.
+    fn seal(&self, payload octets.Octets) Option<octets.Octets> {
+        // The size counts for the blocks only when it is encrypted.
+        var inner = payload.Len() + 1
+        if self.isSizeHidden() {
+            inner += 4
+        }
+        var filling usize = 16
+        filling -= inner % 16
+        if filling < 4 {
+            filling += 16
+        }
+        var packet = octets.New()
+        packet.PushBig(u64.From(payload.Len() + 1 + filling), 4)
+        packet.Push(u64.From(filling))
+        packet.Add(payload)
+        packet.Add(random(filling))
+        const out = self.cover(packet)
+        self.next()
+        out
+    }
+
+    fn cover(&self, packet octets.Octets) Option<octets.Octets> {
+        match self.armour.shape {
+            bare: {
+                return .Some(packet.Copy())
+            }
+            galois: {
+                const size = packet.Part(0, 4)
+                const made = crypto.SealGCM(
+                    self.key.Bytes(),
+                    self.start.Bytes(),
+                    packet.Part(4, packet.Len()).Bytes(),
+                    size.Bytes()
+                )
+                countUp(&self.start, 1)
+                return joined(size, $made)
+            }
+            sealed: {
+                const size = packet.Part(0, 4)
+                const inner = packet.Part(4, packet.Len())
+                const made = self.crypt(inner) else {
+                    return .None
+                }
+                var out = size.Copy()
+                out.Add(made)
+                out.Add(self.code(out))
+                return .Some(out)
+            }
+            signed: {
+                const code = self.code(packet)
+                const made = self.crypt(packet) else {
+                    return .None
+                }
+                var out = made
+                out.Add(code)
+                return .Some(out)
+            }
+        }
+    }
+
+    // Encrypts or decrypts whole blocks and moves the start on.
+    fn crypt(&self, data octets.Octets) Option<octets.Octets> {
+        const made = crypto.CryptCTR(
+            self.key.Bytes(),
+            self.start.Bytes(),
+            data.Bytes()
+        ) else {
+            return .None
+        }
+        countUp(&self.start, u64.From(data.Len() / 16))
+        .Some(octets.FromBytes(made))
+    }
+
+    // Returns the code that shows that nobody changed a packet.
+    fn code(self, data octets.Octets) octets.Octets {
+        var whole = octets.New()
+        whole.PushBig(self.count, 4)
+        whole.Add(data)
+        kdf.Hmac(self.armour.digest, self.codeKey, whole)
+    }
+
+    // Takes the next packet when all of it has come, and returns what is in
+    // it.
+    fn open(
+        &self,
+        &line stream.Stream
+    ) Result<Option<octets.Octets>, Error> {
+        const known = self.sizeOf(&line) else reason {
+            return .Err(reason)
+        }
+        const size = known else {
+            return .Ok(.None)
+        }
+        const all = size + 4 + self.armour.codeSize
+        if line.Len() < all return .Ok(.None)
+        const packet = self.uncover(line.Take(all), size) else {
+            return .Err(damaged("a packet was changed on its way"))
+        }
+        self.first = octets.New()
+        self.next()
+        const filling = usize.From(packet.At(0))
+        if filling < 4 || filling + 1 >= size {
+            return .Err(damaged("a packet is filled up in a wrong way"))
+        }
+        .Ok(.Some(packet.Part(1, size - filling)))
+    }
+
+    // Returns the size of the next packet without the four bytes that hold it.
+    fn sizeOf(&self, &line stream.Stream) Result<Option<usize>, Error> {
+        const need usize = 16 if self.armour.shape == .signed else 4
+        if line.Len() < need return .Ok(.None)
+        if self.first.IsEmpty() {
+            var start = octets.New()
+            while start.Len() < need {
+                start.Push(line.At(start.Len()))
+            }
+            if self.armour.shape == .signed {
+                const plain = self.crypt(start) else {
+                    return .Err(damaged("a packet cannot be opened"))
+                }
+                start = plain
+            }
+            self.first = start
+        }
+        const size = self.first.Big(0, 4)
+        // OpenSSH has the same limit.
+        if size < 8 || size > 262144 {
+            return .Err(damaged("a packet has a wrong size"))
+        }
+        var whole = size
+        if self.isSizeHidden() {
+            whole += 4
+        }
+        const block u64 = 8 if self.armour.shape == .bare else 16
+        if whole % block != 0 {
+            return .Err(damaged("a packet has a wrong size"))
+        }
+        .Ok(.Some(usize.From(size)))
+    }
+
+    // Opens a whole packet and returns it without its size.
+    fn uncover(&self, data octets.Octets, size usize) Option<octets.Octets> {
+        const inner = data.Part(4, size + 4)
+        const code = data.Part(size + 4, data.Len())
+        match self.armour.shape {
+            bare: {
+                return .Some(inner)
+            }
+            galois: {
+                const made = crypto.OpenGCM(
+                    self.key.Bytes(),
+                    self.start.Bytes(),
+                    data.Part(4, data.Len()).Bytes(),
+                    data.Part(0, 4).Bytes()
+                )
+                countUp(&self.start, 1)
+                return joined(octets.New(), $made)
+            }
+            sealed: {
+                const wanted = self.code(data.Part(0, size + 4))
+                if !isSame(wanted, code) return .None
+                return self.crypt(inner)
+            }
+            signed: {
+                // The first block is open already.
+                const rest = self.crypt(data.Part(16, size + 4)) else {
+                    return .None
+                }
+                var packet = self.first.Copy()
+                packet.Add(rest)
+                if !isSame(self.code(packet), code) return .None
+                return .Some(packet.Part(4, packet.Len()))
+            }
+        }
+    }
+}
+
+// Compares two codes in a time that does not tell where they differ.
+fn isSame(left octets.Octets, right octets.Octets) bool {
+    if left.Len() != right.Len() return false
+    var different u64 = 0
+    var at usize = 0
+    while at < left.Len() {
+        different = different | (left.At(at) ^ right.At(at))
+        at += 1
+    }
+    different == 0
+}
+
+fn joined(
+    front octets.Octets,
+    $made Result<own bytes.Bytes, crypto.Error>
+) Option<octets.Octets> {
+    const data = made else {
+        return .None
+    }
+    var out = front.Copy()
+    out.Add(octets.FromBytes(data))
+    .Some(out)
+}
+
+fn random(count usize) octets.Octets {
+    const made = crypto.Random(u64.From(count)) else {
+        panic("the system gives no random numbers")
+    }
+    octets.FromBytes(made)
+}

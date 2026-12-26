@@ -1,0 +1,104 @@
+package ssh
+
+import octets
+import sshkey
+import std.text
+import stream
+import vec
+
+// Asks an agent something and returns its answer.
+task consult(
+    $path String,
+    $payload octets.Octets
+) Option<octets.Octets> {
+    // Without a stroke it would be the name of another machine.
+    if !text.StartsWith(path, "/") return .None
+    const dialing = stream.Dial(stream.To(path, 0))
+    const dialed = $dialing.wait()
+    const line = dialed else {
+        return .None
+    }
+    var out = sshkey.NewWriter()
+    out.Bytes(payload)
+    const writing = line.Write(out.Data.Copy())
+    const written = $writing.wait()
+    const next = written else {
+        return .None
+    }
+    const waiting = next.Need(4)
+    const waited = $waiting.wait()
+    const sized = waited else {
+        return .None
+    }
+    var before = sized
+    const size = before.Take(4).Big(0, 4)
+    // OpenSSH allows no more either.
+    if size == 0 || size > 262144 return .None
+    const reading = before.Need(usize.From(size))
+    const read = $reading.wait()
+    const whole = read else {
+        return .None
+    }
+    var after = whole
+    const answer = after.Take(usize.From(size))
+    const closing = after.Close()
+    $closing.wait()
+    .Some(answer)
+}
+
+// Lists the keys of an agent, the first one last.
+task agentKeys($path String) vec.Vec<octets.Octets> {
+    var out = vec.New<octets.Octets>()
+    var question = octets.New()
+    question.Push(11)
+    const asking = spawn consult($path, $question)
+    const asked = $asking.wait()
+    const answer = asked else {
+        return out
+    }
+    if answer.At(0) != 12 return out
+    var from = sshkey.NewReader(answer.Part(1, answer.Len()))
+    const count = from.Number() else {
+        return out
+    }
+    var found = vec.New<octets.Octets>()
+    while u64.From(found.Len()) < count {
+        const blob = from.Bytes() else {
+            break
+        }
+        const comment = from.Bytes() else {
+            break
+        }
+        discard comment
+        found.Push($blob)
+    }
+    while !found.IsEmpty() {
+        const blob = found.Pop() else {
+            break
+        }
+        out.Push($blob)
+    }
+    out
+}
+
+// Lets an agent sign with one of its keys.
+task agentSign(
+    $path String,
+    $blob octets.Octets,
+    $data octets.Octets,
+    flags u64
+) Option<octets.Octets> {
+    var question = sshkey.NewWriter()
+    question.Byte(13)
+    question.Bytes(blob)
+    question.Bytes(data)
+    question.Number(flags)
+    const asking = spawn consult($path, question.Data.Copy())
+    const asked = $asking.wait()
+    const answer = asked else {
+        return .None
+    }
+    if answer.At(0) != 14 return .None
+    var from = sshkey.NewReader(answer.Part(1, answer.Len()))
+    from.Bytes()
+}

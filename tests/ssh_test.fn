@@ -1,0 +1,307 @@
+package ssh
+
+import kdf
+import octets
+import pubkey
+import sshkey
+import std.format
+import std.net
+import std.text
+import std.time
+
+struct stage {
+    config Config
+    serving Task<String>
+}
+
+fn newPlace(password String) stage {
+    const listener = net.Listen("127.0.0.1", 0) else {
+        panic("cannot listen")
+    }
+    const key = pubkey.NewKey(.Ed25519) else {
+        panic("no key")
+    }
+    var config = To("127.0.0.1", "ada")
+    config.Port = listener.Port
+    config.Patience = time.Seconds(5)
+    config.Ways.Push(.Password(words = password + ""))
+    config.Hosts.Add("127.0.0.1", listener.Port, key.Public())
+    stage { config = config serving = spawn serve($listener, $key) }
+}
+
+fn exitOf(exit Exit) String {
+    match exit {
+        Code(number): "code " + format.U64(number)
+        Signal(name): "signal " + name
+        Silent: "silent"
+    }
+}
+
+fn wordsIn(outcome Result<Output, Error>) String {
+    match outcome {
+        Ok(output): {
+            const words = output.Text() else {
+                return "no text"
+            }
+            return exitOf(output.Exit) + " " + words + textOf(output.Err)
+        }
+        Err(reason): Reason(reason)
+    }
+}
+
+// Runs one line, and returns what came of it and what the server has seen.
+task tryLine($line String, $data octets.Octets) String {
+    const stage { config serving } = newPlace("secret")
+    const opening = Open($config)
+    const opened = $opening.wait()
+    const client = opened else reason {
+        return Reason(reason)
+    }
+    var program = Command(line)
+    program.Data = data
+    const running = client.Handle.Run($program)
+    const ran = $running.wait()
+    const closing = $client.Close()
+    $closing.wait()
+    const seen = $serving.wait()
+    wordsIn(ran) + "; " + seen
+}
+
+fn outcomeOf(line String, data String) String {
+    const trying = spawn tryLine(copied(line), octets.FromText(data))
+    const tried = $trying.wait()
+    tried
+}
+
+fn copied(line String) String {
+    line + ""
+}
+
+test "programs get input and give output and a number" {
+    const found = outcomeOf("echo", "hello")
+    expect(found == "code 7 hello; login login open close bye")
+    const errors = outcomeOf("errors", "x")
+    expect(errors == "code 7 xoops; login login open close bye")
+    const signal = outcomeOf("signal", "")
+    expect(signal == "signal KILL ; login login open close bye")
+}
+
+test "programs that do not start say so" {
+    const words = "the server refuses: it does not start the program"
+    const found = outcomeOf("refuse", "x")
+    expect(found == words + "; login login open close bye")
+}
+
+test "keys change while a program runs" {
+    const found = outcomeOf("keys", "still here")
+    expect(found == "code 7 still here; login login open close bye")
+}
+
+test "changed packets end the connection" {
+    const words = "the server is wrong: a packet was changed on its way"
+    // The server may still speak when the client has gone, so what it has seen
+    // last is not always the same.
+    const found = outcomeOf("bent", "x")
+    expect(text.StartsWith(found, words + "; login login open "))
+    const odd = outcomeOf("nonsense", "")
+    const reason = "the server is wrong: a message makes no sense"
+    expect(text.StartsWith(odd, reason + "; login login open "))
+}
+
+test "much data goes through small windows" {
+    var data = octets.New()
+    data.Resize(100000, 65)
+    const words = textOf(data)
+    const found = outcomeOf("echo", words)
+    expect(found == "code 7 " + words + "; login login open close bye")
+}
+
+// Leaves the fingerprint away, which is another one each time.
+fn nameOf(error Error) String {
+    match error {
+        Stranger(key): "stranger"
+        _: Reason(error)
+    }
+}
+
+task tryOpen($password String, isKnown bool) String {
+    const stage { config serving } = newPlace(password)
+    var settings = config
+    if !isKnown {
+        settings.Hosts = sshkey.NewHosts()
+    }
+    const opening = Open($settings)
+    const opened = $opening.wait()
+    const client = opened else reason {
+        const seen = $serving.wait()
+        return nameOf(reason) + " " + seen
+    }
+    const banner = client.Banner + ""
+    const reaching = client.Handle.Connect("far", 80)
+    const reached = $reaching.wait()
+    const closing = $client.Close()
+    $closing.wait()
+    const seen = $serving.wait()
+    const session = reached else reason {
+        return banner + ", " + Reason(reason) + " " + seen
+    }
+    discard session
+    "reached"
+}
+
+test "servers check users, and users check servers" {
+    const wrong = spawn tryOpen("wrong", true)
+    const refused = $wrong.wait()
+    const words = "cannot log in, the server takes password"
+    expect(refused == words + " login login gone")
+    const unknown = spawn tryOpen("secret", false)
+    const stranger = $unknown.wait()
+    // It never hears of the user.
+    expect(stranger == "stranger gone")
+    const right = spawn tryOpen("secret", true)
+    const denied = $right.wait()
+    const reason = "be kindbe kind, the server refuses: no way "
+    expect(denied == reason + "login login open bye")
+}
+
+fn guardWith(armour armour) guard {
+    const roots = roots {
+        digest = .SHA256
+        front = octets.FromText("front")
+        session = octets.FromText("session")
+    }
+    roots.guard(armour, 65)
+}
+
+test "starts count up over all bytes" {
+    var start = octets.New()
+    start.Resize(16, 255)
+    countUp(&start, 1)
+    var zero = octets.New()
+    zero.Resize(16, 0)
+    expect(start.Equal(zero))
+    start.SetBig(8, 18446744073709551615, 8)
+    countUp(&start, 3)
+    expect(start.Hex() == "00000000000000010000000000000002")
+    var short = octets.New()
+    short.Resize(12, 255)
+    countUp(&short, 2)
+    expect(short.Hex() == "ffffffff0000000000000001")
+}
+
+test "keys are as long as they must be" {
+    const digests = [kdf.Digest.SHA256, .SHA512]
+    for digest in digests {
+        const roots = roots {
+            digest = digest
+            front = octets.FromText("front")
+            session = octets.FromText("session")
+        }
+        const long = roots.key(67, 100)
+        expect(long.Len() == 100)
+        expect(long.Part(0, 16).Equal(roots.key(67, 16)))
+        expect(!long.Part(0, 16).Equal(roots.key(68, 16)))
+    }
+}
+
+test "both sides find the same methods" {
+    expect(nameOr(common("a,b,c", "c,b")) == "b")
+    expect(nameOr(common("a,b", "ab,c")) == "none")
+    expect(nameOr(common("", "a")) == "none")
+    const theirs = serverOffer()
+    const terms = agree(theirs, listed(hostKinds())) else reason {
+        panic(Reason(reason))
+    }
+    expect(terms.isStrict && !terms.hasStray)
+    expect(terms.sending.shape == .galois)
+    expect(terms.receiving.shape == .signed)
+    const other = agree(theirs, "ssh-rsa") else reason {
+        const words = "the server knows no kind of host key known here"
+        expect(Reason(reason) == words)
+        return
+    }
+    discard other
+    expect(false)
+}
+
+fn nameOr(found Option<String>) String {
+    match found {
+        Some(name): name + ""
+        None: "none"
+    }
+}
+
+test "kinds of keys that are known come first" {
+    const key = pubkey.NewKey(.RSA) else {
+        panic("no key")
+    }
+    var hosts = sshkey.NewHosts()
+    const usual = listed(hostKinds())
+    expect(preferred(hosts.Kinds("a", 22)) == usual)
+    hosts.Add("a", 22, key.Public())
+    const rest = "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384," +
+        "ecdsa-sha2-nistp521"
+    const wanted = "rsa-sha2-512,rsa-sha2-256," + rest
+    expect(preferred(hosts.Kinds("a", 22)) == wanted)
+}
+
+test "passwords answer only questions that hide them" {
+    var out = sshkey.NewWriter()
+    out.Byte(60)
+    out.Text("")
+    out.Text("")
+    out.Text("")
+    out.Number(2)
+    out.Text("Name: ")
+    out.Bool(true)
+    out.Text("Password: ")
+    out.Bool(false)
+    const reply = replyTo(out.Data, "pw") else {
+        panic("no answer")
+    }
+    expect(reply.Hex() == "3d0000000200000000000000027077")
+    expect(replyTo(out.Data.Part(0, out.Data.Len() - 1), "pw").IsNone())
+}
+
+test "words are quoted for a shell" {
+    expect(Quoted("a b") == "'a b'")
+    expect(Quoted("it's") == "'it'\\''s'")
+    expect(Quoted("") == "''")
+}
+
+// Closes the client though the input of a session is still held.
+task tryLeave() String {
+    const stage { config serving } = newPlace("secret")
+    const opening = Open($config)
+    const opened = $opening.wait()
+    const client = opened else reason {
+        return Reason(reason)
+    }
+    const starting = client.Handle.Start(Command("echo"))
+    const started = $starting.wait()
+    const session = started else reason {
+        return Reason(reason)
+    }
+    const Session { Parts Input Life } = session
+    const writing = Input.Write(octets.FromText("hello"))
+    const written = $writing.wait()
+    written else reason {
+        return Reason(reason)
+    }
+    discard Life
+    const closing = $client.Close()
+    $closing.wait()
+    const late = Input.Write(octets.FromText("more"))
+    const refused = $late.wait()
+    const seen = $serving.wait()
+    refused else reason {
+        return Reason(reason) + "; " + seen
+    }
+    "it went through"
+}
+
+test "sessions that are left do not hold the connection" {
+    const leaving = spawn tryLeave()
+    const left = $leaving.wait()
+    expect(text.StartsWith(left, "it is over; login login open "))
+}

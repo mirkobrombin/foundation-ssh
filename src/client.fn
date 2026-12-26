@@ -1,0 +1,158 @@
+package ssh
+
+import octets
+import pubkey
+import sshkey
+import std.collections
+import std.concurrent
+import std.text
+import std.time
+import stream
+import vec
+
+// Tells which server to use and how to log in.
+@concurrent.Transferable()
+struct Config {
+    // Holds the name or the address of the server.
+    Host String
+    // Holds the port, which is mostly 22.
+    Port u64
+    // Holds the name of the user there.
+    User String
+    // Holds the ways to log in. They are tried in order.
+    Ways vec.Vec<Way>
+    // Holds the servers that are known, mostly from `~/.ssh/known_hosts`.
+    // Others are refused.
+    Hosts sshkey.Hosts
+    // Holds how long the server may take for each step, and how long it may be
+    // silent afterwards until it is asked for a sign of life.
+    Patience time.Duration
+}
+
+// Returns the settings for a server on the port 22 with half a minute of
+// patience. They still need ways to log in and the known servers.
+fn To(host String, user String) Config {
+    Config {
+        Host = text.Copy(host)
+        Port = 22
+        User = text.Copy(user)
+        Ways = vec.New<Way>()
+        Hosts = sshkey.NewHosts()
+        Patience = time.Seconds(30)
+    }
+}
+
+// A connection to a server, on which any number of programs can run at the
+// same time.
+struct Client {
+    // Starts programs.
+    Handle Handle
+    // Holds what the server tells everyone who logs in, or nothing.
+    Banner String
+    // Holds the key of the server.
+    HostKey pubkey.PublicKey
+    talking Task<void>
+
+    // Ends the connection. It waits until all clones of the handle are gone
+    // and all sessions are over.
+    fn Close($self) Task<void> {
+        const Client { Handle Banner HostKey talking } = self
+        discard Handle
+        talking
+    }
+}
+
+// Connects to a server, checks who it is, and logs in. When the server is not
+// known, this fails with `Stranger` before the server hears of any password.
+fn Open($config Config) Task<Result<own Client, Error>> {
+    spawn open($config)
+}
+
+task open($config Config) Result<own Client, Error> {
+    const Config { Host Port User Ways Hosts Patience } = config
+    var target = stream.To(Host, Port)
+    target.Timeout = Patience
+    const dialing = stream.Dial($target)
+    const dialed = $dialing.wait()
+    const line = dialed else reason {
+        return .Err(.Network(error = reason))
+    }
+    const kinds = preferred(Hosts.Kinds(Host, Port))
+    const settling = spawn settle(own site {
+        line = line
+        wire = newWire($kinds)
+        user = User
+        banner = ""
+        ways = ""
+        isIn = false
+    })
+    const settled = $settling.wait()
+    const known = settled else reason {
+        return .Err(reason)
+    }
+    const hostKey = keyOf(known.wire.hostKey) else {
+        return .Err(damaged("it has shown no key"))
+    }
+    const verdict = judged(Hosts, Host, Port, hostKey)
+    match verdict {
+        Some(reason): {
+            return .Err(reason)
+        }
+        None: {}
+    }
+    const entering = spawn login($known, queued($Ways))
+    const entered = $entering.wait()
+    const site = entered else reason {
+        return .Err(reason)
+    }
+    const site {
+        line as ready
+        wire
+        user
+        banner
+        ways
+        isIn
+    } = site
+    const Channel { sender as asks receiver as inbox } = channel<begin>(256)
+    const Channel { sender as orders receiver as errands } =
+        channel<order>(4096)
+    var patience u64 = 1
+    if Patience.Nanoseconds() > 0 {
+        patience = octets.Unsigned(Patience.Nanoseconds())
+    }
+    const desk = newDesk($wire, $orders)
+    .Ok(own Client {
+        Handle = Handle { asks = asks }
+        Banner = banner
+        HostKey = hostKey
+        talking = spawn talk($ready, $desk, $inbox, $errands, patience)
+    })
+}
+
+fn keyOf(from Option<pubkey.PublicKey>) Option<pubkey.PublicKey> {
+    match from {
+        Some(key): .Some(key.Copy())
+        None: .None
+    }
+}
+
+fn judged(
+    hosts sshkey.Hosts,
+    host String,
+    port u64,
+    key pubkey.PublicKey
+) Option<Error> {
+    match hosts.Check(host, port, key) {
+        Known: .None
+        Unknown: .Some(.Stranger(key = key.Copy()))
+        _: .Some(.Changed(key = key.Copy()))
+    }
+}
+
+fn queued($ways vec.Vec<Way>) own collections.Queue<Way> {
+    var out = collections.NewQueue<Way>()
+    ways.Each(fn(at usize, one Way) void capture(&out) {
+        out.Enqueue(copyWay(one))
+    })
+    out
+}

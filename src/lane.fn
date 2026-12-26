@@ -1,0 +1,219 @@
+package ssh
+
+import octets
+import vec
+
+// Something that a task wants for its channel.
+enum wish {
+    data(data octets.Octets)
+    resize(size Terminal)
+    signal(name String)
+}
+
+struct errand {
+    id u64
+    wish wish
+    // Hears when all is on its way.
+    reply Sender<verdict>
+}
+
+struct verdict {
+    result Result<void, Error>
+}
+
+// What comes to a connection from the tasks that use it.
+enum order {
+    errand(errand errand)
+    // Tells that so many bytes were taken.
+    took(meal meal)
+    // Says that nobody sends any more.
+    finish(id u64)
+    // Says that nobody uses the channel any more.
+    leave(id u64)
+    // Says that nothing more is passed on.
+    pumped(id u64)
+}
+
+struct meal {
+    id u64
+    size usize
+}
+
+// Where a channel leads to.
+enum mission {
+    program(program Program)
+    tunnel(place place)
+    // Takes the place of the others once the channel is open.
+    done
+}
+
+struct place {
+    host String
+    port u64
+}
+
+// Asks for a channel.
+struct begin {
+    mission mission
+    parts Sender<Part>
+    // These end when nobody sends or uses the channel any more.
+    input Receiver<bool>
+    life Receiver<bool>
+    reply Sender<answered>
+}
+
+struct answered {
+    result Result<grant, Error>
+}
+
+// What a task needs for its channel.
+struct grant {
+    id u64
+    orders Sender<order>
+}
+
+// One channel of a connection.
+struct lane {
+    id u64
+    // Holds the number that the server has for it.
+    there u64
+    mission mission
+    reply Option<Sender<answered>>
+    // Counts the answers that must come before the program runs.
+    steps u64
+    events Option<Sender<Part>>
+    // Counts the bytes that may still be sent, and those that may still come.
+    window u64
+    most usize
+    room usize
+    // Counts the bytes that were taken since the server has heard of it.
+    owed usize
+    // Holds what waits to be sent, from `at` on.
+    body octets.Octets
+    at usize
+    replies vec.Vec<Sender<verdict>>
+    exit Exit
+    isOpen bool
+    // Tells that nobody uses it any more.
+    isLeft bool
+    isEnding bool
+    isEndSent bool
+    isCloseSent bool
+    isClosed bool
+    // Tells that nobody takes its output, though the program may go on.
+    isDeaf bool
+    // Counts the tasks that still work for it. Each ends when its sender is
+    // gone.
+    helpers u64
+    inputStop Option<Sender<bool>>
+    lifeStop Option<Sender<bool>>
+    pumpStop Option<Sender<bool>>
+    tasks vec.Vec<Task<void>>
+}
+
+methods lane {
+    // Tells whether there is something to send that the server allows.
+    fn isReady(self) bool {
+        if !self.isOpen || self.isCloseSent || self.isEndSent return false
+        if self.at < self.body.Len() return self.window > 0
+        self.isEnding
+    }
+
+    // Ends the tasks that are not needed any more. As long as somebody may
+    // take the last parts, two of them are.
+    fn dismiss(&self) void {
+        if self.isClosed || self.isLeft {
+            self.inputStop = .None
+        }
+        if self.isLeft {
+            self.pumpStop = .None
+        }
+        if self.isLeft || (self.isClosed && self.isDeaf) {
+            self.lifeStop = .None
+        }
+    }
+
+    // Takes the next piece to send.
+    fn cut(&self) octets.Octets {
+        var size = self.body.Len() - self.at
+        if size > self.most {
+            size = self.most
+        }
+        if u64.From(size) > self.window {
+            size = usize.From(self.window)
+        }
+        const out = self.body.Part(self.at, self.at + size)
+        self.at += size
+        self.window -= u64.From(size)
+        if self.at == self.body.Len() {
+            self.body = octets.New()
+            self.at = 0
+        }
+        out
+    }
+}
+
+// Tells a connection when nobody holds the other end of a channel any more, or
+// when the connection does not want to know it any more.
+task watch(
+    $held Receiver<bool>,
+    $stops Receiver<bool>,
+    $last order,
+    $orders Sender<order>
+) void {
+    select {
+        const some = held.receive(): {}
+        const stop = stops.receive(): {}
+        else error: {
+            // Nobody ever sends something, so this is how it ends.
+        }
+    }
+    // The connection stays until this has come.
+    discard orders.send(last)
+}
+
+// Passes on what comes, and tells the connection what was taken.
+task pump(
+    id u64,
+    $events Receiver<Part>,
+    $parts Sender<Part>,
+    $stops Receiver<bool>,
+    $orders Sender<order>
+) void {
+    var isTaken = true
+    while isTaken {
+        var next Option<Part> = .None
+        select {
+            const some = events.receive(): {
+                next = .Some(some)
+            }
+            const stop = stops.receive(): {}
+            else error: {}
+        }
+        const part = next else {
+            break
+        }
+        const size = sizeOfPart(part)
+        isTaken = false
+        select {
+            parts.send(part): {
+                isTaken = true
+            }
+            const stop = stops.receive(): {}
+            else error: {}
+        }
+        // What nobody wants counts as taken too.
+        discard orders.send(.took(meal = meal { id = id size = size }))
+    }
+    discard events
+    // The connection stays until this has come.
+    discard orders.send(.pumped(id = id))
+}
+
+fn sizeOfPart(part Part) usize {
+    match part {
+        Out(data): data.Len()
+        Err(data): data.Len()
+        _: 0
+    }
+}
