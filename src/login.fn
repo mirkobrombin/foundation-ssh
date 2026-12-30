@@ -77,14 +77,42 @@ task move($from own site) Result<own site, Error> {
     }
 }
 
+// A connection and the message that came, if there was one.
+struct read {
+    site own site
+    payload Option<octets.Octets>
+}
+
+fn readOne($from own site) Result<read, Error> {
+    const site { line as held wire as keys user banner ways isIn } = from
+    var line = held
+    var wire = keys
+    const next = wire.next(&line) else reason {
+        return .Err(reason)
+    }
+    .Ok(read {
+        site = own site {
+            line = line
+            wire = wire
+            user = user
+            banner = banner
+            ways = ways
+            isIn = isIn
+        }
+        payload = next
+    })
+}
+
 // Waits until both sides use their new keys.
 task settle($from own site) Result<own site, Error> {
     var site = from
     while true {
-        const next = site.wire.next(&site.line) else reason {
+        const found = readOne($site) else reason {
             return .Err(reason)
         }
-        if next.IsSome() {
+        const read { site as current payload } = found
+        site = current
+        if payload.IsSome() {
             return .Err(damaged("something came before the keys"))
         }
         if site.wire.isReady() return .Ok(site)
@@ -103,9 +131,11 @@ task ask($from own site, $payload octets.Octets) Result<heard, Error> {
     var site = from
     site.wire.put(payload)
     while true {
-        const next = site.wire.next(&site.line) else reason {
+        const found = readOne($site) else reason {
             return .Err(reason)
         }
+        const read { site as current payload as next } = found
+        site = current
         match next {
             Some(answer): {
                 if answer.At(0) != 53 {

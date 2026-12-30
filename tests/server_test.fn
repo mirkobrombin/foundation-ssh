@@ -91,13 +91,50 @@ task more($from own peer) Option<own peer> {
     })
 }
 
+struct opened {
+    peer own peer
+    payload Option<octets.Octets>
+}
+
+// Takes the next message out of what has come, if it is whole.
+fn openOne($from own peer) Option<opened> {
+    const peer {
+        line as held
+        sealer
+        opener as guarded
+        key
+        session
+        there
+        isClosed
+    } = from
+    var line = held
+    var opener = guarded
+    const payload = opener.open(&line) else {
+        return .None
+    }
+    .Some(opened {
+        peer = own peer {
+            line = line
+            sealer = sealer
+            opener = opener
+            key = key
+            session = session
+            there = there
+            isClosed = isClosed
+        }
+        payload = payload
+    })
+}
+
 task listen($from own peer) Option<said> {
     var peer = from
     while true {
-        const opened = peer.opener.open(&peer.line) else {
+        const found = openOne($peer) else {
             return .None
         }
-        match opened {
+        const opened { peer as current payload as message } = found
+        peer = current
+        match message {
             Some(payload): {
                 return .Some(said { peer = peer payload = payload })
             }

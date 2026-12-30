@@ -1,5 +1,5 @@
 format foundation.lock/v1
-root ssh 0.1.0
+root ssh 0.1.1
 target linux
 package asn1 0.1.0 sha256:0d93778b97094704814de7af1cffcdd9771445fdbb87703e757d0ac33e3591cf registry foundation
 package basex 0.1.0 sha256:8b1516374061124f572073e06c4c8ad98e9fc65a2438016126adf5d7b785d3df registry foundation
